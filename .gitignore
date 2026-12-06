@@ -1,0 +1,24 @@
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Large downloaded benchmark dirs & raw Harbor job logs (merged results live in results/*.jsonl)
+jobs/
+terminal-bench/
+terminal-bench-sample/
+
+# Local SQLite score caches
+data/*.sqlite
+data/*.sqlite-wal
+data/*.sqlite-shm
+
+# OS / editors
+.DS_Store
+.env
