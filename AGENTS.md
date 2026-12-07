@@ -8,24 +8,30 @@ This file orients future coding/research agents picking up `active_memory`.
   - `store.py` — Immutable L2 `TraceStore` (SQLite + FTS5 + queryable `advances_goal`, `is_dead_end`, `invalidates_prior`, `char_len` columns + `LineageGroup` registry). Exposes `drill_down`, `drill_down_group`, `search_trace`, and RLM helpers (`fts`, `sql`, `step`, `obs`, `span`, `group`).
   - `scorer.py` — Prefill-only `JevStepScorer` (`dspy.experimental.TypeSafe("jev-latest")`, batched 3-`Noul` signature) with WAL-mode SQLite content-hash cache (`data/jev_score_cache.sqlite`) and `HeuristicStepScorer` for offline unit tests.
   - `rlm_repl.py` — Persistent auto-echoing `TraceREPL` bound to external L2 `TraceStore` (`trace`).
-  - `shaper.py` — All context managers:
-    - `RawLogContext` (`raw_log`)
-    - `SlidingWindowContext` (`sliding_window`)
-    - `ShapedContext` (`shaped_context`)
-    - `RLMSqliteShapedContext` (`rlm_sqlite_shaped` / `rlm_v4_fold`: age-decaying fresh tip + L2 spill-on-write + watermark gate + selective Jev + TracePress `lm_fold` with `[#step_id]` citations)
-  - `harbor_agent.py` — Harbor 0.28 `BaseAgent` (`ActiveMemoryAgent`, v0.3.0) wrapping all arms for Daytona sandboxes, with decoupled `action_turns` vs `max_l2_turns` and per-trial `active_memory_metrics.json` + `trace_summary.json` logging.
+  - `shaper.py` — Core context managers (`RawLogContext`, `SlidingWindowContext`, `ShapedContext`, `RLMSqliteShapedContext` with terminal-native fast-paths and bounded aged actions).
+  - `live/` — Modular, domain-agnostic live-learning memory plugin package:
+    - `protocol.py` — `ResourceRef(kind, uri, slice_key, op)`, `StepEvent`, `StepAdapter`, and `MemoryModule` lifecycle interface (`on_init`, `on_step`, `should_keep_dense`, `is_superseded`, `format_decayed`, `render_sections`, `stats`).
+    - `adapters.py` — Pluggable perception adapters: `GenericToolAdapter` (structured SQL/log/URL/artifact tools + JSON/tabular/log compression + generic hazards), `ShellStepAdapter` (shell file slices & shell hazard resolution), and `CompositeStepAdapter` (default).
+    - `parser.py` — Zero-LLM deterministic shell/code analyzer & structural outliner (`exit_code`, `[THOUGHT]`/heredoc stripping, code/data outlines).
+    - `world_state.py` — Recommendation A: domain-agnostic `WorkingSetModule` (3-resource / 24K-char `(kind, uri, slice_key)` LRU cache, post-write/re-read superseding, adapter compression) + `WorldStateModule` (Turn-0 requirement checklist, mutated-resource registry, active/resolved hazard tracker).
+    - `live_learning.py` — Recommendation B (v2 calibrated): `FailureToRuleModule` (event-driven rule distillation capped at `max_rules=5`, hypothesis ledger with explicit refutation, identical-slice + URL-polling loop guard with 3-step cooldown).
+    - `context.py` & `registry.py` — `LiveMemoryContext` (composes built-in modules + `StepAdapter` + arbitrary `extra_modules`) and `LIVE_PRESETS` (`live_mem_a`, `live_mem_b`, `live_mem_ab`).
+  - `harbor_agent.py` — Harbor 0.28 `BaseAgent` (`ActiveMemoryAgent`, v0.5.0) wrapping all baseline and `live_mem_*` arms (`max_output_tokens=4096`, malformed JSON/truncation guards, `[THOUGHT]` preservation, full `cmd[:12000]`, explicit `OpenAI`/SQLite FD cleanup).
   - `eval_live.py` — Closed-loop 24-task SQLite + noisy service-log investigation benchmark.
   - `eval_whowhen.py` — Streaming failure attribution benchmark over `data/who_and_when/Hand-Crafted.parquet`.
   - `llm.py` — OpenRouter client + `UsageTracker` (tracks LLM, compaction/fold, and Jev tokens/cost separately).
   - `stats.py` — Exact McNemar (`binomtest`), 95% Wilson CIs, paired Wilcoxon summaries.
-- `tests/test_shaper.py` — Offline unit tests (4 tests). **Always run `.venv/bin/pytest tests/ -q`** (not bare `pytest`, which tries to collect downloaded `terminal-bench/` container tests if present).
+- `tests/test_shaper.py` & `tests/test_live_memory.py` — Offline unit tests (19 tests). **Always run `.venv/bin/pytest tests/ -q`** (not bare `pytest`, which tries to collect downloaded `terminal-bench/` container tests if present).
 - `scripts/analyze_results.py` — Recomputes all tables, Wilson CIs, McNemar tests, and Wilcoxon tests directly from `results/*.jsonl`.
+- `scripts/run_tb2_experiment.py` — Reusable paired Terminal-Bench 2.0 Harbor/Daytona runner and collector (`--job-group`, `--arms`, `--tasks-file`, `--collect-only`, enforces Daytona `-n <= 5` cap, runs strictly one Harbor process at a time).
 - `results/` — Committed raw JSONL outputs for all completed benchmarks:
-  - `live_24.jsonl` (N=24 × 4 arms)
+  - `live_24.jsonl` (N=24 × 6 arms: `raw_log` 24/24, `sliding_window` 23/24, `shaped_context` 23/24, `rlm_sqlite_shaped` 23/24, `live_mem_a` 22/24, `live_mem_ab` 24/24)
   - `whowhen_30.jsonl` (N=30 × 4 arms)
   - `tb2_sample_terra_10.jsonl` (N=10 × 6 arm iterations on `terminal-bench-sample@2.0`)
-  - `tb2_scaled_30_tasks.json` (deterministic 30-task stride selection from `terminal-bench@2.0`)
-  - `tb2_scaled_terra.jsonl` (N=21 clean 3-arm paired Terminal-Bench 2.0 results on `openai/gpt-6.1-terra`)
+  - `tb2_scaled_30_tasks.json` & `tb2_scaled_21_tasks.json` (deterministic 30-task stride selection & 21 clean tasks from `terminal-bench@2.0`)
+  - `tb2_scaled_terra.jsonl` (N=21 clean 3-arm paired Terminal-Bench 2.0 results on `openai/gpt-6.1-terra`, v0.3.0)
+  - `tb2_live_8_tasks.json` & `tb2_live_v04_8.jsonl` (N=8 clean 4-arm paired v0.4.0 pilot: `raw_log` 7/8, `rlm_sqlite_shaped` 4/8, `live_mem_a` 7/8 at -43.8% cost, `live_mem_ab` 6/8)
+  - `tb2_scaled20_v05.jsonl` (N=20 clean 4-arm paired v0.5.0 scaled results: `raw_log` 17/20, `rlm_sqlite_shaped` 13/20, `live_mem_a` 17/20 at -45.7% cost, `live_mem_ab` 17/20 at -39.8% cost)
 - `data/who_and_when/` — Committed `Hand-Crafted.parquet` and `Algorithm-Generated.parquet` from `Kevin355/Who_and_When`.
 - `REPORT.md` — Complete experimental writeup with per-task matrices and honest limitations.
 

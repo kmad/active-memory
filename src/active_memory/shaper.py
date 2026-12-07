@@ -596,7 +596,8 @@ class RLMSqliteShapedContext:
     def _classify_or_score_step(self, step: TraceStep, tracker: UsageTracker | None = None) -> StepScore:
         """Deterministic fast-path for structural/obvious steps; selective Jev only for ambiguous steps."""
         act_low = (step.action or "").lower()
-        obs_low = (step.observation or "").lower()
+        obs_raw = step.observation or ""
+        obs_low = obs_raw.lower()
 
         # 1. Structural schema / artifact listings -> auto-pin (zero Jev)
         if "list_artifacts" in act_low or step.actor == "python_repl":
@@ -609,7 +610,68 @@ class RLMSqliteShapedContext:
         if any(tok in obs_low for tok in ("sql error:", "log error:", "search error:", ": 0 matches.", "sql ok (0 rows)")):
             return StepScore(advances_goal=0.10, is_dead_end=0.92, invalidates_prior=0.05, cached=True)
 
-        # 3. Otherwise use Jev if available
+        # 3. Explicit TOOL CALL ERROR -> auto-collapse dead-end (zero Jev)
+        if "tool call error" in obs_low:
+            return StepScore(advances_goal=0.05, is_dead_end=0.95, invalidates_prior=0.05, cached=True)
+
+        # 4. Terminal-native fast-paths for bash / exit_code outputs (zero Jev)
+        if step.actor == "bash" or "exit_code=" in obs_low:
+            # 4a. System/environment hazards -> high-signal invalidation/discovery (never silently buried)
+            hazard_tokens = (
+                "dpkg was interrupted",
+                "e: dpkg",
+                "permission denied",
+                "temporary failure in name resolution",
+                "no space left on device",
+                "segmentation fault",
+                "assertionerror",
+                "modulenotfounderror",
+            )
+            if any(tok in obs_low for tok in hazard_tokens):
+                return StepScore(advances_goal=0.78, is_dead_end=0.65, invalidates_prior=0.78, cached=True)
+
+            # Strip optional "[THOUGHT] ...\n" prefix before matching bash commands
+            cmd_low = act_low
+            if cmd_low.startswith("[thought]"):
+                nl = cmd_low.find("\n")
+                cmd_low = cmd_low[nl + 1 :].strip() if nl != -1 else ""
+
+            is_exit_zero = (
+                obs_low.startswith("exit_code=0\n")
+                or obs_low.strip() == "exit_code=0"
+                or "\nexit_code=0\n" in obs_low
+                or step.metadata.get("exit_code") == 0
+            )
+            if is_exit_zero:
+                # 4b. Noisy boilerplate installs/downloads that succeeded cleanly -> auto-collapse
+                install_cmds = ("apt-get update", "apt-get install", "pip install", "pip3 install", "wget ", "curl ")
+                install_warn_tokens = (
+                    "dpkg was interrupted",
+                    "e: dpkg",
+                    "e: ",
+                    "error:",
+                    "warning:",
+                    "traceback",
+                    "failed",
+                    "permission denied",
+                )
+                if (
+                    len(obs_raw) > 1500
+                    and any(tok in cmd_low for tok in install_cmds)
+                    and not any(tok in obs_low for tok in install_warn_tokens)
+                ):
+                    return StepScore(advances_goal=0.22, is_dead_end=0.72, invalidates_prior=0.05, cached=True)
+
+                # 4c. Clean small structural inspection -> structural pin (capped to first 4)
+                inspect_cmds = ("ls ", "find ", "git status", "git log", "cat /etc/os-release")
+                if len(obs_raw) <= 2200 and (
+                    any(tok in cmd_low for tok in inspect_cmds) or cmd_low in ("ls", "find")
+                ):
+                    if len(self._structural_pin_ids) < 4:
+                        self._structural_pin_ids.add(step.step_id)
+                    return StepScore(advances_goal=0.70, is_dead_end=0.08, invalidates_prior=0.05, cached=True)
+
+        # 5. Otherwise use Jev if available
         if self.scorer is not None:
             raw_for_score = f"[{step.actor}] ACTION: {step.action}\nOBSERVATION: {step.observation}" if step.action else f"[{step.actor}] {step.observation}"
             sc = self.scorer.score_step(
@@ -767,10 +829,38 @@ class RLMSqliteShapedContext:
 
     def _render_step_body(self, st: TraceStep, *, is_fresh: bool = False) -> str:
         limit = self.cfg.fresh_max_chars if is_fresh else self.cfg.spill_chars
-        if len(st.observation or "") > limit:
-            prev = _structural_spill_preview(st.observation, st.step_id)
-            return f"ACTION: {st.action}\n{prev}" if st.action else prev
-        return st.raw_text
+        action = st.action or ""
+        obs = st.observation or ""
+
+        if is_fresh:
+            if len(action) > self.cfg.fresh_max_chars:
+                head = int(self.cfg.fresh_max_chars * 0.75)
+                tail = self.cfg.fresh_max_chars - head
+                act_rendered = (
+                    action[:head]
+                    + f"\n... [action truncated {len(action) - self.cfg.fresh_max_chars} chars; L2 step #{st.step_id}] ...\n"
+                    + action[-tail:]
+                )
+            else:
+                act_rendered = action
+        elif len(action) > 1000:
+            act_rendered = (
+                action[:600]
+                + f"\n... [action truncated {len(action) - 800} chars; L2 step #{st.step_id}] ...\n"
+                + action[-200:]
+            )
+        else:
+            act_rendered = action
+
+        parts: list[str] = []
+        if act_rendered:
+            parts.append(f"ACTION: {act_rendered}")
+        if obs:
+            if len(obs) > limit:
+                parts.append(_structural_spill_preview(obs, st.step_id))
+            else:
+                parts.append(f"OBSERVATION: {obs}")
+        return "\n".join(parts) if parts else ""
 
     def render(self) -> str:
         n = len(self._steps)
@@ -816,7 +906,7 @@ class RLMSqliteShapedContext:
             pin_lines = ["=== PINNED FACTS & SCHEMA (full raw data in L2 SQLite `trace`) ==="]
             for _, _, st in selected_pins:
                 if st.step_id in self._structural_pin_ids:
-                    snippet = _clean_one_line(st.observation, 420)
+                    snippet = _extract_pin_snippet(st, 420) if st.actor == "bash" else _clean_one_line(st.observation, 420)
                     pin_lines.append(f"- [step #{st.step_id} | SCHEMA | {st.actor}] {snippet}")
                 else:
                     sc = st.score

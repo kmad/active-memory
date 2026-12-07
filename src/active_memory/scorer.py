@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Protocol
 
@@ -122,11 +123,25 @@ class JevStepScorer:
                     cached=True,
                 )
 
-        # Fresh TypeSafe instance per call keeps history isolated and thread-safe
-        lm = TypeSafe(self.model)
-        pred = dspy.Predict(StepGoalScore)
-        pred.set_lm(lm)
-        out = pred(goal=goal, prior_state=prior_clipped or "(start of run)", step_text=clipped)
+        # Fresh TypeSafe instance per call keeps history isolated and thread-safe;
+        # retry transient DNS/network hiccups cleanly.
+        out = None
+        lm = None
+        last_err: Exception | None = None
+        for attempt in range(3):
+            try:
+                lm = TypeSafe(self.model)
+                pred = dspy.Predict(StepGoalScore)
+                pred.set_lm(lm)
+                out = pred(goal=goal, prior_state=prior_clipped or "(start of run)", step_text=clipped)
+                break
+            except Exception as e:
+                last_err = e
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+        if out is None:
+            # Degrade gracefully on persistent transient scorer outage rather than crashing a 20-min trial
+            return StepScore(advances_goal=0.45, is_dead_end=0.25, invalidates_prior=0.10, cached=False)
 
         p_adv = float(out.advances_goal.probability)
         p_dead = float(out.is_dead_end.probability)

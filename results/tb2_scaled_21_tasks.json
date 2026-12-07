@@ -1,0 +1,23 @@
+[
+  "build-pov-ray",
+  "chess-best-move",
+  "constraints-scheduling",
+  "dna-assembly",
+  "extract-moves-from-video",
+  "filter-js-from-html",
+  "fix-git",
+  "git-leak-recovery",
+  "headless-terminal",
+  "make-doom-for-mips",
+  "merge-diff-arc-agi-task",
+  "mteb-leaderboard",
+  "nginx-request-logging",
+  "password-recovery",
+  "polyglot-c-py",
+  "protein-assembly",
+  "pytorch-model-cli",
+  "regex-chess",
+  "schemelike-metacircular-eval",
+  "sqlite-with-gcov",
+  "train-fasttext"
+]

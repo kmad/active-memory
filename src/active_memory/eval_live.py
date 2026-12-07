@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from active_memory.live import build_live_context, is_live_arm
 from active_memory.llm import UsageTracker, chat_completion, make_openrouter_client
 from active_memory.scorer import JevStepScorer
 from active_memory.shaper import RLMSqliteShapedContext, RLMShaperConfig, RawLogContext, ShapedContext, ShaperConfig, SlidingWindowContext
@@ -639,11 +640,29 @@ def run_live_task(
                 eager_score=False,
             ),
         )
+    elif is_live_arm(arm):
+        ctx = build_live_context(
+            arm,
+            goal=task.goal,
+            scorer=scorer,
+            client=client,
+            overrides={
+                "recent_k": 4,
+                "fresh_k": 1,
+                "fresh_max_chars": 8000,
+                "engage_chars": 6500,
+                "spill_chars": 1200,
+                "fold_every": 4,
+                "fold_model": model,
+            },
+            tracker=tracker,
+        )
     else:
         raise ValueError(f"Unknown arm: {arm}")
 
+    live_arm = is_live_arm(arm)
     can_drill = arm == "shaped_context"
-    can_repl = arm == "rlm_sqlite_shaped"
+    can_repl = (arm == "rlm_sqlite_shaped") or live_arm
     tools = BASE_TOOLS + (DRILL_EXTRA_TOOLS if can_drill else []) + ([PYTHON_REPL_TOOL] if can_repl else [])
 
     sys_prompt = (
@@ -660,6 +679,14 @@ def run_live_task(
                 " Large tool outputs are spilled external to your prompt into an immutable L2 SQLite+FTS5 store (`trace`). "
                 "You have a persistent `python_repl` bound to `trace` (`trace.fts(q)`, `trace.sql(q)`, `trace.obs(step_id)`, `trace.span(a,b)`). "
                 "Use `python_repl` whenever you need to search spilled outputs, inspect full tables/logs, or do exact arithmetic."
+                + (
+                    " Your working context also maintains live structured sections (ACTIVE WORKING SET of pinned hot "
+                    "resources (files, URLs, outputs), LIVE WORLD STATE & REQUIREMENT CHECKLIST, and/or LEARNED TASK "
+                    "RULES & HYPOTHESIS LEDGER): follow learned rules, resolve any flagged hazards, and verify all "
+                    "requirements before calling `submit_answer`."
+                    if live_arm
+                    else ""
+                )
                 if can_repl
                 else ""
             )
@@ -735,7 +762,14 @@ def run_live_task(
                 step_id += 1
             else:
                 obs = _exec_env_tool(task, fn, args)
-                ctx.add_step(step_id, "tool", act_str, obs, tracker=tracker)
+                ctx.add_step(
+                    step_id,
+                    "tool",
+                    act_str,
+                    obs,
+                    metadata={"tool_name": fn, "tool_args": args},
+                    tracker=tracker,
+                )
                 step_id += 1
 
         if done:
@@ -798,7 +832,14 @@ def main() -> None:
     with out_path.open("a") as f:
         with ThreadPoolExecutor(max_workers=args.workers) as ex:
             futs = {
-                ex.submit(run_live_task, t, arm, args.model, scorer if arm in ("shaped_context", "rlm_sqlite_shaped") else None, args.max_turns): (t.task_id, arm)
+                ex.submit(
+                    run_live_task,
+                    t,
+                    arm,
+                    args.model,
+                    scorer if (arm in ("shaped_context", "rlm_sqlite_shaped") or is_live_arm(arm)) else None,
+                    args.max_turns,
+                ): (t.task_id, arm)
                 for t, arm in jobs
             }
             for fut in as_completed(futs):

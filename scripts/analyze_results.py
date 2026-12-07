@@ -43,6 +43,8 @@ def load_by_arm(path: str, id_key: str) -> dict[str, dict[str, dict[str, Any]]]:
         if not line.strip():
             continue
         r = json.loads(line)
+        if r.get("error"):
+            continue
         by.setdefault(r["arm"], {})[str(r[id_key])] = r
     return by
 
@@ -89,10 +91,27 @@ def summarize_whowhen(path: str) -> None:
 
 
 def main() -> None:
-    summarize_pass_bench("Live DB & Log Investigation", "results/live_24.jsonl", "task_id", ["raw_log", "sliding_window", "shaped_context", "rlm_sqlite_shaped"])
+    summarize_pass_bench(
+        "Live DB & Log Investigation",
+        "results/live_24.jsonl",
+        "task_id",
+        ["raw_log", "sliding_window", "shaped_context", "rlm_sqlite_shaped", "live_mem_a", "live_mem_ab"],
+    )
     summarize_whowhen("results/whowhen_30.jsonl")
     summarize_pass_bench("Terminal-Bench 2.0 Sample (gpt-6.1-terra)", "results/tb2_sample_terra_10.jsonl", "task_name", ["raw_log", "sliding_window", "shaped_context", "rlm_sqlite_shaped", "rlm_v3", "rlm_v4_fold"])
-    summarize_pass_bench("Scaled Terminal-Bench 2.0 (gpt-6.1-terra)", "results/tb2_scaled_terra.jsonl", "task_name", ["raw_log", "sliding_window", "rlm_v4_fold"])
+    summarize_pass_bench("Scaled Terminal-Bench 2.0 v0.3.0 (gpt-6.1-terra)", "results/tb2_scaled_terra.jsonl", "task_name", ["raw_log", "sliding_window", "rlm_v4_fold"])
+    summarize_pass_bench(
+        "Live Memory Pilot TB 2.0 v0.4.0 (gpt-6.1-terra)",
+        "results/tb2_live_v04_8.jsonl",
+        "task_name",
+        ["raw_log", "rlm_sqlite_shaped", "live_mem_a", "live_mem_ab"],
+    )
+    summarize_pass_bench(
+        "Scaled Generalized Live Memory TB 2.0 v0.5.0 (gpt-6.1-terra)",
+        "results/tb2_scaled20_v05.jsonl",
+        "task_name",
+        ["raw_log", "rlm_sqlite_shaped", "live_mem_a", "live_mem_ab"],
+    )
 
 
 if __name__ == "__main__":

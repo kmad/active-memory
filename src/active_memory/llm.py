@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -129,7 +130,20 @@ def chat_completion(
     if tools:
         kwargs["tools"] = tools
         kwargs["tool_choice"] = "auto"
-    resp = client.chat.completions.create(**kwargs)
+    resp: Any = None
+    last_err: Exception | None = None
+    for attempt in range(4):
+        try:
+            resp = client.chat.completions.create(**kwargs)
+            if getattr(resp, "choices", None):
+                break
+            last_err = RuntimeError(f"Empty choices in completion response (attempt {attempt + 1})")
+        except Exception as e:
+            last_err = e
+        if attempt < 3:
+            time.sleep(min(8.0, 1.5 * (2 ** attempt)))
+    if resp is None or not getattr(resp, "choices", None):
+        raise last_err or RuntimeError("Completion failed with empty choices")
     if tracker is not None and resp.usage is not None:
         tracker.add_llm(
             model,
