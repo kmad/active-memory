@@ -46,22 +46,6 @@ Incoming (action_t, observation_t)
 
 ---
 
-## Visual Explainers
-
-### 1. Side-by-Side Comparison of Base Context Architectures (Turns 1 → 12)
-![Four context architectures side-by-side](assets/01_four_arms_comparison.gif)
-
-### 2. Age-Decaying "Shape" + External L2 SQLite/FTS5 Lifecycle (`rlm_v4_fold`)
-![Age-decaying Shape lifecycle](assets/02_age_decay_shape.gif)
-
-### 3. TracePress (`lm_map` / `lm_reduce` / `lm_fold`) + TypeSafe `jev-latest` Scoring Pipeline
-![TracePress and Jev scoring pipeline](assets/03_jev_tracepress_pipeline.gif)
-
-### 4. Baseline Benchmark Tradeoffs & Early Engineering Arc
-![Benchmark results dashboard](assets/04_benchmark_tradeoff.gif)
-
----
-
 ## Headline Results Across Cross-Domain Benchmarks
 
 All raw trial records are committed in `results/` and can be re-verified with `.venv/bin/python scripts/analyze_results.py`.
