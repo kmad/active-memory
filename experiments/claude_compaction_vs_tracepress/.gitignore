@@ -1,0 +1,9 @@
+.venv/
+jobs/
+__pycache__/
+.pytest_cache/
+.tp_cache/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+uv.lock
