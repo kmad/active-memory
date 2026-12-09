@@ -222,7 +222,7 @@ class CCVTHarborAgent(BaseAgent):
                     messages=messages,
                     ledger=ledger,
                     tools=tools,
-                    max_tokens=4096,
+                    max_tokens=16384,
                     threshold_tokens=self.trigger_tokens if is_claude_compact else None,
                 )
                 peak_input_tokens = max(peak_input_tokens, runner.last_message_input_tokens)
@@ -272,20 +272,26 @@ class CCVTHarborAgent(BaseAgent):
 
                     if tu.name == "run_bash":
                         cmd = str(args.get("command", ""))
-                        try:
-                            tout = min(240, max(5, int(args.get("timeout_sec", 90) or 90)))
-                        except (TypeError, ValueError):
-                            tout = 90
-                        try:
-                            res = await environment.exec(cmd, timeout_sec=tout)
-                            parts = [f"exit_code={res.return_code}"]
-                            if res.stdout:
-                                parts.append(f"STDOUT:\n{res.stdout[:60_000]}")
-                            if res.stderr:
-                                parts.append(f"STDERR:\n{res.stderr[:25_000]}")
-                            obs = "\n".join(parts)
-                        except Exception as e:  # noqa: BLE001
-                            obs = f"EXEC ERROR: {e}"
+                        if not cmd.strip():
+                            obs = (
+                                "ERROR: empty `command` received (likely due to max_tokens truncation of a very "
+                                "large tool call). Split large file writes into smaller commands."
+                            )
+                        else:
+                            try:
+                                tout = min(240, max(5, int(args.get("timeout_sec", 90) or 90)))
+                            except (TypeError, ValueError):
+                                tout = 90
+                            try:
+                                res = await environment.exec(cmd, timeout_sec=tout)
+                                parts = [f"exit_code={res.return_code}"]
+                                if res.stdout:
+                                    parts.append(f"STDOUT:\n{res.stdout[:60_000]}")
+                                if res.stderr:
+                                    parts.append(f"STDERR:\n{res.stderr[:25_000]}")
+                                obs = "\n".join(parts)
+                            except Exception as e:  # noqa: BLE001
+                                obs = f"EXEC ERROR: {e}"
                         sid = step_counter
                         step_counter += 1
                         step_rec = {"step_id": sid, "action": cmd[:4000], "observation": obs}
@@ -294,7 +300,16 @@ class CCVTHarborAgent(BaseAgent):
                         display_obs = f"[#{sid}] {obs}" if is_tp else obs
                         results.append({"type": "tool_result", "tool_use_id": tu.id, "content": display_obs})
                         added_chars += len(display_obs)
-                        trace_log.append({"turn": turns_used, "step": sid, "tool": "run_bash", "chars": len(obs)})
+                        trace_log.append(
+                            {
+                                "turn": turns_used,
+                                "step": sid,
+                                "tool": "run_bash",
+                                "cmd": cmd[:120],
+                                "stop_reason": getattr(resp, "stop_reason", None),
+                                "chars": len(obs),
+                            }
+                        )
                     else:
                         obs = f"Unknown tool: {tu.name}"
                         results.append({"type": "tool_result", "tool_use_id": tu.id, "content": obs})

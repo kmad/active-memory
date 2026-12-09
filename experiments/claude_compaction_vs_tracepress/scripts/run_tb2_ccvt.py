@@ -39,6 +39,7 @@ def run_arm(
     max_turns: int,
     trigger_tokens: int,
     n_concurrent: int,
+    override_daytona_limits: bool = False,
 ) -> int:
     if n_concurrent > 4:
         raise ValueError("Keep n_concurrent <= 4 to avoid Daytona sandbox timeouts.")
@@ -68,6 +69,8 @@ def run_arm(
         "--agent-kwarg",
         f"map_model={map_model}",
     ]
+    if override_daytona_limits:
+        cmd.extend(["--override-cpus", "4", "--override-memory-mb", "8192", "--override-storage-mb", "10240"])
     for t in tasks:
         cmd.extend(["-i", t])
     print("RUNNING:", " ".join(cmd), flush=True)
@@ -102,6 +105,28 @@ def collect(jobs_dir: Path, arms: list[str], out_jsonl: Path, suite_name: str = 
 
             metrics_file = trial_dir / "agent" / "ccvt_metrics.json"
             metrics: dict[str, Any] = json.loads(metrics_file.read_text()) if metrics_file.exists() else {}
+            vmetrics_file = trial_dir / "verifier" / "metrics.json"
+            vmetrics: dict[str, Any] = {}
+            if vmetrics_file.exists():
+                try:
+                    vmetrics = json.loads(vmetrics_file.read_text())
+                except Exception:  # noqa: BLE001
+                    vmetrics = {}
+            partial_score = vmetrics.get("partial_score")
+            if partial_score is None:
+                # Fallback to ctrf.json test pass ratio if available
+                ctrf_file = trial_dir / "verifier" / "ctrf.json"
+                if ctrf_file.exists():
+                    try:
+                        summ = json.loads(ctrf_file.read_text()).get("results", {}).get("summary", {})
+                        tot = int(summ.get("tests", 0) or 0)
+                        pas = int(summ.get("passed", 0) or 0)
+                        if tot > 0:
+                            partial_score = round(pas / tot, 4)
+                            vmetrics.setdefault("tests_passed", pas)
+                            vmetrics.setdefault("tests_total", tot)
+                    except Exception:  # noqa: BLE001
+                        pass
             usage = metrics.get("usage") or {
                 "main_calls": 0,
                 "main_input_tokens": 0,
@@ -126,6 +151,12 @@ def collect(jobs_dir: Path, arms: list[str], out_jsonl: Path, suite_name: str = 
                     "arm": arm,
                     "passed": bool(reward >= 1.0 and not exc_msg),
                     "reward": reward,
+                    "partial_score": float(partial_score) if partial_score is not None else reward,
+                    "verifier_metrics": {
+                        k: vmetrics[k]
+                        for k in ("partial_score", "tests_passed", "tests_total", "total_passed", "total_tests", "gates_passed", "gates_total")
+                        if k in vmetrics
+                    },
                     "turns_used": int(metrics.get("turns_used", 0)),
                     "steps_logged": int(metrics.get("steps_logged", 0)),
                     "drill_downs": int(metrics.get("drill_downs", 0)),
@@ -155,6 +186,8 @@ def main() -> None:
     p.add_argument("--max-turns", type=int, default=80)
     p.add_argument("--tp-trigger-tokens", type=int, default=50_000)
     p.add_argument("--n-concurrent", type=int, default=3)
+    p.add_argument("--override-daytona-limits", action="store_true", help="cap cpu=4, mem=8192MB, disk=10240MB for Daytona")
+    p.add_argument("--suite-name", default="tb4")
     p.add_argument("--collect-only", action="store_true")
     p.add_argument("--out", default=str(EXP_DIR / "results" / "openrouter_tb4.jsonl"))
     args = p.parse_args()
@@ -177,9 +210,10 @@ def main() -> None:
                 max_turns=args.max_turns,
                 trigger_tokens=trig,
                 n_concurrent=args.n_concurrent,
+                override_daytona_limits=args.override_daytona_limits,
             )
             print(f"Arm {arm} (trigger={trig}) finished with rc={rc}", flush=True)
-    collect(jobs_dir, args.arms, Path(args.out))
+    collect(jobs_dir, args.arms, Path(args.out), suite_name=args.suite_name)
 
 
 if __name__ == "__main__":

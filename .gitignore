@@ -15,6 +15,7 @@ terminal-bench/
 terminal-bench-sample/
 terminal-bench-cpu-only/
 swe-marathon/
+long-horizon-terminal-bench-2.0/
 
 # Local SQLite score caches
 data/*.sqlite
