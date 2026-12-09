@@ -283,13 +283,18 @@ class CCVTHarborAgent(BaseAgent):
                             except (TypeError, ValueError):
                                 tout = 90
                             try:
-                                res = await environment.exec(cmd, timeout_sec=tout)
+                                res = await asyncio.wait_for(
+                                    environment.exec(cmd, timeout_sec=tout),
+                                    timeout=tout + 30,
+                                )
                                 parts = [f"exit_code={res.return_code}"]
                                 if res.stdout:
                                     parts.append(f"STDOUT:\n{res.stdout[:60_000]}")
                                 if res.stderr:
                                     parts.append(f"STDERR:\n{res.stderr[:25_000]}")
                                 obs = "\n".join(parts)
+                            except TimeoutError:
+                                obs = f"EXEC TIMEOUT after {tout}s"
                             except Exception as e:  # noqa: BLE001
                                 obs = f"EXEC ERROR: {e}"
                         sid = step_counter
@@ -320,6 +325,9 @@ class CCVTHarborAgent(BaseAgent):
                 last_added_chars = added_chars
                 if finished:
                     break
+        except asyncio.CancelledError:
+            err = "CancelledError: agent run cancelled (timeout)"
+            raise
         except Exception as e:  # noqa: BLE001
             err = f"{type(e).__name__}: {str(e)[:300]}"
         finally:
@@ -327,29 +335,28 @@ class CCVTHarborAgent(BaseAgent):
                 runner.client.close()
             except Exception:  # noqa: BLE001
                 pass
-
-        elapsed = round(time.time() - t0, 2)
-        u = ledger.to_dict()
-        context.n_input_tokens = ledger.total_input_tokens
-        context.n_output_tokens = ledger.total_output_tokens
-        context.cost_usd = round(ledger.total_cost_usd, 6)
-        context.metadata = {
-            "arm": self.arm,
-            "model": self.llm_model,
-            "map_model": tp_map if is_tp else None,
-            "turns_used": turns_used,
-            "steps_logged": step_counter,
-            "drill_downs": drill_downs,
-            "finished": finished,
-            "peak_input_tokens": peak_input_tokens,
-            "summary_chars": summary_chars,
-            "elapsed_s": elapsed,
-            "error": err,
-            "usage": u,
-        }
-        try:
-            self.logs_dir.mkdir(parents=True, exist_ok=True)
-            (self.logs_dir / "ccvt_metrics.json").write_text(json.dumps(context.metadata, indent=2))
-            (self.logs_dir / "trace_summary.json").write_text(json.dumps(trace_log, indent=2))
-        except Exception:  # noqa: BLE001
-            pass
+            elapsed = round(time.time() - t0, 2)
+            u = ledger.to_dict()
+            context.n_input_tokens = ledger.total_input_tokens
+            context.n_output_tokens = ledger.total_output_tokens
+            context.cost_usd = round(ledger.total_cost_usd, 6)
+            context.metadata = {
+                "arm": self.arm,
+                "model": self.llm_model,
+                "map_model": tp_map if is_tp else None,
+                "turns_used": turns_used,
+                "steps_logged": step_counter,
+                "drill_downs": drill_downs,
+                "finished": finished,
+                "peak_input_tokens": peak_input_tokens,
+                "summary_chars": summary_chars,
+                "elapsed_s": elapsed,
+                "error": err,
+                "usage": u,
+            }
+            try:
+                self.logs_dir.mkdir(parents=True, exist_ok=True)
+                (self.logs_dir / "ccvt_metrics.json").write_text(json.dumps(context.metadata, indent=2))
+                (self.logs_dir / "trace_summary.json").write_text(json.dumps(trace_log, indent=2))
+            except Exception:  # noqa: BLE001
+                pass

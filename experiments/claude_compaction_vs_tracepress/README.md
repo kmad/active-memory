@@ -1,10 +1,10 @@
 # Claude Native Compaction vs. TracePress (OpenRouter Head-to-Head)
 
-Controlled, paired evaluation comparing **Anthropic's native server-side compaction** (`compact-2026-01-12` via OpenRouter) against **[TracePress](https://github.com/Ziems/tracepress)** (`lm_map` → `lm_reduce` with lossless `[#step_id]` lineage + `drill_down`) across **five complementary benchmarks** using `anthropic/claude-sonnet-5.5` on OpenRouter (with exact OpenRouter-billed USD costs).
+Controlled, paired evaluation comparing **Anthropic's native server-side compaction** (`compact-2026-01-12` via OpenRouter) against **[TracePress](https://github.com/Ziems/tracepress)** (`lm_map` → `lm_reduce` with lossless `[#step_id]` lineage + `drill_down`) across **six complementary benchmarks** using `anthropic/claude-sonnet-5.5` on OpenRouter (with exact OpenRouter-billed USD costs).
 
 ---
 
-## Executive Summary Across All 5 Benchmarks
+## Executive Summary Across All 6 Benchmarks
 
 | Benchmark | Regime & Horizon | `claude_compact` | `tracepress` (Haiku map + Sonnet reduce) | Verdict |
 |---|---|---|---|---|
@@ -12,7 +12,8 @@ Controlled, paired evaluation comparing **Anthropic's native server-side compact
 | **2. Multi-Session `Who&When` Attribution** (`N=20`, [`openrouter_attribution_20.jsonl`](results/openrouter_attribution_20.jsonl) + [`_haiku_map.jsonl`](results/openrouter_attribution_20_haiku_map.jsonl)) | 60K–110K token real multi-agent traces, 100% compacted (`20/20`) | 2/20 (10.0%) joint, med step err `15.5`, `$5.51`, `28.4s` | **3/20 (15.0%)** joint, med step err **`11.0`** (`7.0` Sonnet map), **`$2.54`**, **`26.1s`** | **Strict TracePress Pareto win:** higher accuracy, lower step error, faster, and **-53.9% cheaper** (Wilcoxon $p=2\times 10^{-6}$). *(Same-model Sonnet map got best step `±1` at 30% vs 15% but cost `$13.96`.)* |
 | **3. Terminal-Bench 4.x (`terminal-bench-cpu-only`)** (`N=6` clean 3-arm paired, `8` Daytona-compatible, [`openrouter_tb4_clean_paired.jsonl`](results/openrouter_tb4_clean_paired.jsonl)) | Real Docker containers on Daytona, `max_turns=80`, automatic `claude@150k` & `claude@400k` vs `tracepress@50k` | `@150k`: 2/6 (33.3%), `$21.60`, `comp=1`<br>`@400k`: 1/6 (16.7%), `$16.82`, `comp=0` | **2/6 (33.3%)** paired (**3/8** incl. `fin-saccr-rwa`), **`$17.00`**, `comp=10`, `drills=4` | **TracePress matches/beats accuracy at -21.3% cost vs `claude@150k`.** On the 80-turn marathon (`ontology-kg-querying`), TracePress (`comp=8`) cut cost **-57.1%** (`$6.55` vs `$15.25`) and tokens **-54.0%**; `claude@400k` never even triggered compaction (`0/7`). |
 | **4. Long-Horizon Terminal-Bench 2.0 (`silrlab/long-horizon-terminal-bench-2.0`)** (`N=9` paired, [`openrouter_lhtb2_9_paired.jsonl`](results/openrouter_lhtb2_9_paired.jsonl)) | Real scientific Docker containers on Daytona, `max_turns=80`, dense partial-credit rewards `[0, 1]` | `@150k`: mean rew `0.542`, `$4.86`, `comp=0`<br>`@400k`: mean rew `0.469`, `$4.01`, `comp=0` | mean rew **`0.543`** (`0.541` on 8 clean), `$3.93` (8 clean), `comp=0`, `drills=0` | **Pre-compaction null control:** Even on LHTB 2.0, `claude-sonnet-5.5` solved tasks in 6–20 turns with max peak context **42.2K tokens** (`0/27` compactions across all arms; Wilcoxon reward $p=1.0$). Demonstrates zero harness overhead when compaction stays dormant. |
-| **5. High-Volume Live Investigation** (`N=24`, [`openrouter_live_agent_24.jsonl`](results/openrouter_live_agent_24.jsonl)) | 4 SQLite + verbose OTel log archetypes, 7–9 turns, 50K trigger (same-model Sonnet) | **24/24 (100%)**, `$9.68`, `8.88` turns, `24.7s` | **24/24 (100%)**, **`$8.96`** (`-7.4%`, $p=0.44$), **`6.96`** turns, **`22.1s`** | **Ceiling tie (100% vs 100%)** — 1–2 compactions and 2 target facts do not saturate Claude's summary; on the 9 co-compacted tasks, Claude was 14.2% cheaper (`$4.11` vs `$4.79`). |
+| **5. SWE-Marathon (`abundant/swe-marathon`, local Docker/Colima)** *(interim: `stripe-clone`, sweep in progress; [`preflight_swem_stripe.jsonl`](results/preflight_swem_stripe.jsonl))* | Full Stripe-compatible API from scratch (`max_turns=120`, 12 verifier gates / 83 pytest tests) | `@150k`: 10/12 gates (`0.833`), 81/83 tests, peak 89.5K, `c=0`, `$4.66`<br>`@400k`: 0/12 (`0.000`), 5/83 tests, peak 75.4K, `c=0`, `$3.32` | **11/12 gates (`0.917`), 82/83 tests**, peak **50.7K**, **`c=2`**, **`$2.88`** | **Strong interim TracePress win:** highest score (**11/12 gates, 98.8% tests**), **-49.8% input tokens**, and **-38.2% cost** vs `claude@150k`. *(Multi-task sweep on `ruby-rust-port`, `wasm-simd`, `vliw-kernel-optimization`, etc. in progress.)* |
+| **6. High-Volume Live Investigation** (`N=24`, [`openrouter_live_agent_24.jsonl`](results/openrouter_live_agent_24.jsonl)) | 4 SQLite + verbose OTel log archetypes, 7–9 turns, 50K trigger (same-model Sonnet) | **24/24 (100%)**, `$9.68`, `8.88` turns, `24.7s` | **24/24 (100%)**, **`$8.96`** (`-7.4%`, $p=0.44$), **`6.96`** turns, **`22.1s`** | **Ceiling tie (100% vs 100%)** — 1–2 compactions and 2 target facts do not saturate Claude's summary; on the 9 co-compacted tasks, Claude was 14.2% cheaper (`$4.11` vs `$4.79`). |
 
 ---
 
@@ -158,7 +159,18 @@ Sources: [`results/openrouter_lhtb2_9_paired.jsonl`](results/openrouter_lhtb2_9_
 
 ---
 
-### 5. High-Volume Live Multi-Turn Investigation (`N = 24` paired, same-model Sonnet, 50K trigger)
+### 5. SWE-Marathon (`abundant/swe-marathon`, Local Docker/Colima, `max_turns=120`) *(Interim — Sweep in Progress)*
+Source: [`results/preflight_swem_stripe.jsonl`](results/preflight_swem_stripe.jsonl) (`abundant/stripe-clone`, 3-arm paired; full multi-task high-token sweep including `ruby-rust-port`, `wasm-simd`, `vliw-kernel-optimization`, `kubernetes-rust-rewrite`, and `biofabric-rust-rewrite` running locally via Harbor `-e docker` on Colima).
+
+| Task & Arm | Verifier Gates | Pytest Tests | Partial Score | Turns | Peak Input Tokens | Total Input Tokens | Compactions | Exact Cost ($) | Time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `stripe-clone` — **`claude_compact_150k`** | 10 / 12 | 81 / 83 (97.6%) | 0.833 | 31 | 89,472 | 1,886,283 | 0 | $4.66 | 604s |
+| `stripe-clone` — **`claude_compact_400k`** | 0 / 12 | 5 / 83 (6.0%) | 0.000 | 24 | 75,437 | 1,255,842 | 0 | $3.32 | 531s |
+| `stripe-clone` — **`tracepress_haiku_map`** | **11 / 12** | **82 / 83 (98.8%)** | **0.917** | 33 | **50,653** | **947,122 (-49.8%)** | **2** | **$2.88 (-38.2%)** | 702s |
+
+---
+
+### 6. High-Volume Live Multi-Turn Investigation (`N = 24` paired, same-model Sonnet, 50K trigger)
 Source: [`results/openrouter_live_agent_24.jsonl`](results/openrouter_live_agent_24.jsonl).
 
 | Arm | Pass Rate [95% CI] | Tasks Compacted (Events) | Avg Turns | Input Tokens (Main / Comp) | Exact Cost ($) | Avg Latency |

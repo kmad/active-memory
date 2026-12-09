@@ -39,9 +39,14 @@ def run_arm(
     max_turns: int,
     trigger_tokens: int,
     n_concurrent: int,
+    env: str = "daytona",
     override_daytona_limits: bool = False,
+    override_cpus: int | None = None,
+    override_memory_mb: int | None = None,
+    override_storage_mb: int | None = None,
+    timeout_multiplier: float | None = None,
 ) -> int:
-    if n_concurrent > 4:
+    if env == "daytona" and n_concurrent > 4:
         raise ValueError("Keep n_concurrent <= 4 to avoid Daytona sandbox timeouts.")
     arm_dir = jobs_dir / arm
     arm_dir.mkdir(parents=True, exist_ok=True)
@@ -51,7 +56,7 @@ def run_arm(
         "-d",
         dataset,
         "-e",
-        "daytona",
+        env,
         "-n",
         str(n_concurrent),
         "--agent-import-path",
@@ -70,7 +75,17 @@ def run_arm(
         f"map_model={map_model}",
     ]
     if override_daytona_limits:
-        cmd.extend(["--override-cpus", "4", "--override-memory-mb", "8192", "--override-storage-mb", "10240"])
+        override_cpus = override_cpus or 4
+        override_memory_mb = override_memory_mb or 8192
+        override_storage_mb = override_storage_mb or 10240
+    if override_cpus is not None:
+        cmd.extend(["--override-cpus", str(override_cpus)])
+    if override_memory_mb is not None:
+        cmd.extend(["--override-memory-mb", str(override_memory_mb)])
+    if override_storage_mb is not None:
+        cmd.extend(["--override-storage-mb", str(override_storage_mb)])
+    if timeout_multiplier is not None:
+        cmd.extend(["--timeout-multiplier", str(timeout_multiplier)])
     for t in tasks:
         cmd.extend(["-i", t])
     print("RUNNING:", " ".join(cmd), flush=True)
@@ -185,8 +200,13 @@ def main() -> None:
     p.add_argument("--map-model", default="anthropic/claude-haiku-5.5")
     p.add_argument("--max-turns", type=int, default=80)
     p.add_argument("--tp-trigger-tokens", type=int, default=50_000)
+    p.add_argument("--env", default="daytona", help="Harbor environment: daytona, docker, apple-container, etc.")
     p.add_argument("--n-concurrent", type=int, default=3)
     p.add_argument("--override-daytona-limits", action="store_true", help="cap cpu=4, mem=8192MB, disk=10240MB for Daytona")
+    p.add_argument("--override-cpus", type=int, default=None)
+    p.add_argument("--override-memory-mb", type=int, default=None)
+    p.add_argument("--override-storage-mb", type=int, default=None)
+    p.add_argument("--timeout-multiplier", type=float, default=None)
     p.add_argument("--suite-name", default="tb4")
     p.add_argument("--collect-only", action="store_true")
     p.add_argument("--out", default=str(EXP_DIR / "results" / "openrouter_tb4.jsonl"))
@@ -210,7 +230,12 @@ def main() -> None:
                 max_turns=args.max_turns,
                 trigger_tokens=trig,
                 n_concurrent=args.n_concurrent,
+                env=args.env,
                 override_daytona_limits=args.override_daytona_limits,
+                override_cpus=args.override_cpus,
+                override_memory_mb=args.override_memory_mb,
+                override_storage_mb=args.override_storage_mb,
+                timeout_multiplier=args.timeout_multiplier,
             )
             print(f"Arm {arm} (trigger={trig}) finished with rc={rc}", flush=True)
     collect(jobs_dir, args.arms, Path(args.out), suite_name=args.suite_name)
