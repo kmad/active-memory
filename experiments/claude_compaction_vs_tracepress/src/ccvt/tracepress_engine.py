@@ -59,9 +59,9 @@ class TracePressEngine:
             request_timeout=60.0,
             reduce_timeout=180.0,
         )
-        # Note: omit temperature (Claude 5.5 deprecates temperature); pass max_tokens=4096 so default thinking fits.
-        self._reduce_lm = tp.LM(reduce_spec, max_tokens=4096)
-        self._map_lm = tp.LM(map_spec, max_tokens=2048)
+        # Note: omit temperature (Claude 5.5 deprecates temperature); pass high max_tokens so default thinking never truncates.
+        self._reduce_lm = tp.LM(reduce_spec, max_tokens=16384)
+        self._map_lm = tp.LM(map_spec, max_tokens=8192)
 
     # ---- accounting ----
     def _record(self, ledger: UsageLedger, stats: Any) -> dict[str, Any]:

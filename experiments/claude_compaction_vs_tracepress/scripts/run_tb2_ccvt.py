@@ -20,6 +20,7 @@ ARM_DEFAULT_TRIGGERS: dict[str, int] = {
     "claude_compact_400k": 400_000,
     "claude_compact": 50_000,
     "tracepress_haiku_map": 50_000,
+    "tracepress_haiku_150k": 150_000,
     "tracepress_tiered": 50_000,
     "tracepress_compact": 50_000,
 }
@@ -216,9 +217,13 @@ def main() -> None:
     if not args.collect_only:
         for arm in args.arms:
             trig = (
-                args.tp_trigger_tokens
-                if arm.startswith("tracepress")
-                else ARM_DEFAULT_TRIGGERS.get(arm, 150_000)
+                ARM_DEFAULT_TRIGGERS[arm]
+                if arm in ARM_DEFAULT_TRIGGERS and arm.endswith("150k")
+                else (
+                    args.tp_trigger_tokens
+                    if arm.startswith("tracepress")
+                    else ARM_DEFAULT_TRIGGERS.get(arm, 150_000)
+                )
             )
             rc = run_arm(
                 dataset=args.dataset,

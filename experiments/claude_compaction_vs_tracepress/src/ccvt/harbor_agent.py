@@ -144,7 +144,7 @@ class CCVTHarborAgent(BaseAgent):
         runner = ClaudeRunner(self.llm_model, provider="openrouter")
         is_tp = self.arm.startswith("tracepress")
         is_claude_compact = self.arm.startswith("claude_compact")
-        tp_map = self.map_model if self.arm in ("tracepress_tiered", "tracepress_haiku_map") else self.llm_model
+        tp_map = self.map_model if ("tiered" in self.arm or "haiku" in self.arm) else self.llm_model
         engine = TracePressEngine(self.llm_model, tp_map, provider="openrouter") if is_tp else None
 
         tools = BASH_TOOLS + ([DRILL_TOOL] if is_tp else [])

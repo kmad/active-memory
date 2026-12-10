@@ -13,7 +13,7 @@ Both systems used Claude Sonnet 5.5 through OpenRouter for the final answer. Nat
 | Live investigation · tasks solved | 24/24 | 24/24 | $9.68 | $8.96 |
 | Terminal-Bench 4 · tasks solved | 2/6 | 2/6 | $21.60 | $17.00 |
 | Long-Horizon Terminal-Bench 2 · mean reward on 9 tasks | 0.542 | 0.543 | $3.51¹ | $3.93¹ |
-| SWE-Marathon · gates passed on one Stripe task | 10/12 | 11/12 | $4.66 | $2.88 |
+| SWE-Marathon · tasks solved (mean partial) on 4 tasks | 3/4 (0.957) | 1/4 (0.479) | $32.29 | $23.16 |
 
 Costs are total recorded model spend for each set of paired tasks. The ledger uses provider charges when available and can fall back to token-based estimates. ¹Long-Horizon cost covers the eight tasks with complete usage in every arm. The ninth TracePress run timed out after producing scorable artifacts. [Cost accounting](src/ccvt/config.py) · [Harbor collector](scripts/run_tb2_ccvt.py)
 
@@ -31,7 +31,7 @@ The arms had different memory budgets. TracePress kept six separate shard digest
 
 **Long-Horizon Terminal-Bench 2.** Completed runs used at most 42.2K peak input tokens. No compaction was recorded. The 400K native arm averaged 0.469 reward on nine tasks and cost $3.02 on the eight with complete usage. These runs describe performance below the trigger. They provide little evidence about compaction quality or the size of any harness overhead. The nine-task sample combines an eight-task sweep with one preflight task. [Paired trials](results/openrouter_lhtb2_9_paired.jsonl) · [Sweep](results/openrouter_lhtb2_8.jsonl) · [Preflight](results/preflight_lhtb2_v2.jsonl)
 
-**SWE-Marathon.** On `stripe-clone`, the 150K and 400K native runs passed 10 and 0 of 12 gates respectively, although neither compacted. TracePress compacted twice and passed 11 gates. The spread between the two native runs alone exceeded the one-gate difference in the table. This is one task with one run per configuration. [Preflight trials](results/preflight_swem_stripe.jsonl)
+**SWE-Marathon.** Across four high-token tasks (`stripe-clone`, `vliw-kernel-optimization`, `wasm-simd`, `ruby-rust-port`; `max_turns=120`, local Docker/Colima), native at 150K solved 3/4 (mean partial 0.957, $32.29, 3 compactions), native at 400K solved 1/4 (mean partial 0.250, $66.55, 1 compaction at 398.7K peak tokens on `ruby-rust-port` costing $52.72 alone), and TracePress at 50K solved 1/4 (mean partial 0.479, $23.16, 39 compactions). On the two tasks whose working sets fit near 50K–90K (`stripe-clone` and `vliw-kernel-optimization`), TracePress matched or beat native at 38%–53% lower cost ($2.88 vs $4.66; $0.94 vs $1.99). On the two Rust codebase ports (`wasm-simd` and `ruby-rust-port`), the 50K threshold evicted active source files repeatedly (21 and 15 compactions respectively, creating file re-read loops), compounded by `tp.LM` `max_tokens=2048/4096` truncating 30+ extended-thinking summaries. A matched 150K TracePress arm with raised `max_tokens` is next to separate trigger-threshold thrashing from compaction quality. [Paired trials](results/openrouter_swem_4_paired.jsonl) · [Preflight trials](results/preflight_swem_stripe.jsonl)
 
 ## Reproduction
 
