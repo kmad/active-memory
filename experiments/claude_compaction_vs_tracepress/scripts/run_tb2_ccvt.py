@@ -16,13 +16,18 @@ DEFAULT_DATASET = "terminal-bench/terminal-bench-cpu-only"
 DEFAULT_ARMS = ["claude_compact_150k", "claude_compact_400k", "tracepress_haiku_map"]
 
 ARM_DEFAULT_TRIGGERS: dict[str, int] = {
+    "claude_compact_50k": 50_000,
     "claude_compact_150k": 150_000,
     "claude_compact_400k": 400_000,
     "claude_compact": 50_000,
-    "tracepress_haiku_map": 50_000,
+    "tracepress_haiku_50k": 50_000,
     "tracepress_haiku_150k": 150_000,
+    "tracepress_sonnet_50k": 50_000,
+    "tracepress_sonnet_150k": 150_000,
+    "tracepress_haiku_map": 50_000,
     "tracepress_tiered": 50_000,
     "tracepress_compact": 50_000,
+    "prefix_capture": 50_000,
 }
 
 EXP_DIR = Path(__file__).resolve().parents[1]
@@ -41,6 +46,11 @@ def run_arm(
     trigger_tokens: int,
     n_concurrent: int,
     env: str = "daytona",
+    enable_prompt_cache: bool = True,
+    append_only: bool = True,
+    enable_drill_down: bool = True,
+    stop_at_tokens: int | None = None,
+    fork_state_path: str | None = None,
     override_daytona_limits: bool = False,
     override_cpus: int | None = None,
     override_memory_mb: int | None = None,
@@ -74,7 +84,17 @@ def run_arm(
         f"trigger_tokens={trigger_tokens}",
         "--agent-kwarg",
         f"map_model={map_model}",
+        "--agent-kwarg",
+        f"enable_prompt_cache={'true' if enable_prompt_cache else 'false'}",
+        "--agent-kwarg",
+        f"append_only={'true' if append_only else 'false'}",
+        "--agent-kwarg",
+        f"enable_drill_down={'true' if enable_drill_down else 'false'}",
     ]
+    if stop_at_tokens is not None:
+        cmd.extend(["--agent-kwarg", f"stop_at_tokens={stop_at_tokens}"])
+    if fork_state_path:
+        cmd.extend(["--agent-kwarg", f"fork_state_path={fork_state_path}"])
     if override_daytona_limits:
         override_cpus = override_cpus or 4
         override_memory_mb = override_memory_mb or 8192
@@ -174,11 +194,27 @@ def collect(jobs_dir: Path, arms: list[str], out_jsonl: Path, suite_name: str = 
                         if k in vmetrics
                     },
                     "turns_used": int(metrics.get("turns_used", 0)),
+                    "pre_fork_turns": int(metrics.get("pre_fork_turns", 0)),
                     "steps_logged": int(metrics.get("steps_logged", 0)),
                     "drill_downs": int(metrics.get("drill_downs", 0)),
+                    "drill_down_hits": int(metrics.get("drill_down_hits", 0)),
                     "finished": bool(metrics.get("finished", False)),
                     "peak_input_tokens": int(metrics.get("peak_input_tokens", 0)),
                     "summary_chars": metrics.get("summary_chars", []),
+                    "epoch_chars": metrics.get("epoch_chars", []),
+                    "compaction_turns": metrics.get("compaction_turns", []),
+                    "compaction_latencies_s": metrics.get("compaction_latencies_s", []),
+                    "total_compaction_latency_s": float(metrics.get("total_compaction_latency_s", 0.0)),
+                    "file_reads_total": int(metrics.get("file_reads_total", 0)),
+                    "file_rereads_total": int(metrics.get("file_rereads_total", 0)),
+                    "file_reads_post_compaction": int(metrics.get("file_reads_post_compaction", 0)),
+                    "file_rereads_post_compaction": int(metrics.get("file_rereads_post_compaction", 0)),
+                    "reread_rate_post_compaction": float(metrics.get("reread_rate_post_compaction", 0.0)),
+                    "cache_hit_ratio": float(metrics.get("cache_hit_ratio", 0.0)),
+                    "enable_prompt_cache": metrics.get("enable_prompt_cache"),
+                    "append_only": metrics.get("append_only"),
+                    "enable_drill_down": metrics.get("enable_drill_down"),
+                    "forked_from": metrics.get("forked_from"),
                     "elapsed_s": float(metrics.get("elapsed_s", 0.0)),
                     "error": err[:300],
                     "usage": usage,
@@ -201,6 +237,11 @@ def main() -> None:
     p.add_argument("--map-model", default="anthropic/claude-haiku-5.5")
     p.add_argument("--max-turns", type=int, default=80)
     p.add_argument("--tp-trigger-tokens", type=int, default=50_000)
+    p.add_argument("--no-prompt-cache", action="store_true", help="disable Anthropic ephemeral prompt caching")
+    p.add_argument("--recursive-tp", action="store_true", help="use legacy recursive TracePress instead of append-only epochs")
+    p.add_argument("--no-drill-down", action="store_true", help="disable TracePress drill_down tool for ablation")
+    p.add_argument("--stop-at-tokens", type=int, default=None, help="stop and save fork_state.json at token budget")
+    p.add_argument("--fork-state-path", default=None, help="resume from a saved fork_state.json checkpoint")
     p.add_argument("--env", default="daytona", help="Harbor environment: daytona, docker, apple-container, etc.")
     p.add_argument("--n-concurrent", type=int, default=3)
     p.add_argument("--override-daytona-limits", action="store_true", help="cap cpu=4, mem=8192MB, disk=10240MB for Daytona")
@@ -216,15 +257,12 @@ def main() -> None:
     jobs_dir = EXP_DIR / "jobs" / args.job_group
     if not args.collect_only:
         for arm in args.arms:
-            trig = (
-                ARM_DEFAULT_TRIGGERS[arm]
-                if arm in ARM_DEFAULT_TRIGGERS and arm.endswith("150k")
-                else (
-                    args.tp_trigger_tokens
-                    if arm.startswith("tracepress")
-                    else ARM_DEFAULT_TRIGGERS.get(arm, 150_000)
-                )
-            )
+            if arm in ARM_DEFAULT_TRIGGERS and arm.endswith(("50k", "150k", "400k")):
+                trig = ARM_DEFAULT_TRIGGERS[arm]
+            elif arm.startswith("tracepress"):
+                trig = args.tp_trigger_tokens
+            else:
+                trig = ARM_DEFAULT_TRIGGERS.get(arm, 150_000)
             rc = run_arm(
                 dataset=args.dataset,
                 arm=arm,
@@ -236,6 +274,11 @@ def main() -> None:
                 trigger_tokens=trig,
                 n_concurrent=args.n_concurrent,
                 env=args.env,
+                enable_prompt_cache=not args.no_prompt_cache,
+                append_only=not args.recursive_tp,
+                enable_drill_down=not args.no_drill_down,
+                stop_at_tokens=args.stop_at_tokens,
+                fork_state_path=args.fork_state_path,
                 override_daytona_limits=args.override_daytona_limits,
                 override_cpus=args.override_cpus,
                 override_memory_mb=args.override_memory_mb,

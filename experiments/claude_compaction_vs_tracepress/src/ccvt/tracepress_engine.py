@@ -285,6 +285,103 @@ class TracePressEngine:
             return prior_summary
         return str(out_rows[0].to_dict().get("digest") or prior_summary)
 
+    # ---- Live coding/container agent: append-only, plan-preserving, domain-neutral epoch compactor ----
+    def compact_coding_epoch(
+        self,
+        goal: str,
+        epoch_index: int,
+        new_steps: list[dict[str, Any]],
+        ledger: UsageLedger,
+        *,
+        chunk_chars: int = 24_000,
+    ) -> str:
+        """Compact one newly-archived epoch of coding/container turns into an immutable digest.
+
+        Key properties for defensible live compaction:
+          * Append-only: summarizes ONLY `new_steps` (never re-summarizes prior epochs -> zero recursive drift
+            and earlier epoch blocks remain prefix-cacheable).
+          * Plan-preserving: includes each turn's `assistant_plan` (reasoning/checklist) alongside tool calls
+            and observations so plans survive compaction just like in native compaction.
+          * Domain-neutral coding schema with `[#sid]` citations for lossless `drill_down(step_id, pattern=...)`.
+        """
+        if not new_steps:
+            return ""
+        sid_lo = new_steps[0]["step_id"]
+        sid_hi = new_steps[-1]["step_id"]
+        rows: list[dict[str, Any]] = []
+        for s in new_steps:
+            obs = str(s.get("observation") or "")
+            plan = _clip(str(s.get("assistant_plan") or ""), 2000)
+            action = _clip(str(s.get("action") or ""), 3000)
+            for ci, ch in enumerate(_chunk_lines(obs, chunk_chars)):
+                rows.append(
+                    {
+                        "trial": f"e{epoch_index}",
+                        "step": s["step_id"],
+                        "chunk": ci,
+                        "sid": s["step_id"],
+                        "assistant_plan": plan if ci == 0 else "",
+                        "tool_call": action,
+                        "observation": ch,
+                    }
+                )
+        table = tp.from_pandas(pd.DataFrame(rows), levels=["trial", "step", "chunk"])
+        facts = table.lm_map(
+            "sid, assistant_plan, tool_call, observation -> key_facts, is_dead_end: bool",
+            instructions=(
+                f"Task goal: {_clip(goal, 1200)}\n"
+                "Extract the concrete engineering state from this agent step chunk: exact file paths read/created/"
+                "modified, key symbol names/APIs/schemas/line numbers discovered, build or test outcomes with exact "
+                "failing test names or compiler/runtime errors, ruled-out approaches, and the assistant's explicit "
+                "plan or next steps. Ignore routine verbose logs or redundant output. "
+                "Set is_dead_end=true ONLY if this chunk has zero useful state, plan, or error information."
+            ),
+            lm=self._map_lm,
+        )
+        useful = facts.filter(lambda r: not bool(r.get("is_dead_end", False)))
+        merged = useful.group_by("trial").lm_reduce(
+            "sid, assistant_plan, tool_call, key_facts -> digest",
+            instructions=(
+                f"Task goal: {_clip(goal, 1200)}\n"
+                f"Produce a concise, self-contained engineering checkpoint for Epoch {epoch_index} "
+                f"(steps #{sid_lo}..#{sid_hi}). Organize into short bullet sections:\n"
+                "- **Files & State Modified**: exact paths created/edited and current state\n"
+                "- **Verified Codebase Facts & Contracts**: key structs, routes, CLI flags, schemas, invariants\n"
+                "- **Build/Test Status & Open Errors**: exact passing/failing counts and verbatim error messages\n"
+                "- **Ruled-Out Dead Ends**: approaches that failed and why\n"
+                "- **Active Plan / Next Steps**: what the agent planned to do next at the end of this epoch\n"
+                "Cite the source step as [#sid] on every concrete fact or error so the agent can call "
+                "`drill_down(step_id, pattern=...)` if exact verbatim lines are needed."
+            ),
+            lm=self._reduce_lm,
+        )
+        out_rows = merged.collect()
+        stats = tp.last_run()
+        self._record(ledger, stats)
+        if not out_rows:
+            return f"Epoch {epoch_index} (#{sid_lo}..#{sid_hi}): no high-signal state extracted (use drill_down)."
+        return str(out_rows[0].to_dict().get("digest") or "").strip()
+
+
+def _chunk_lines(text: str, chunk_chars: int) -> list[str]:
+    """Split text cleanly on line boundaries without mid-observation truncation."""
+    if len(text) <= chunk_chars:
+        return [text]
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for ln in text.splitlines(keepends=True):
+        if cur and cur_len + len(ln) > chunk_chars:
+            chunks.append("".join(cur))
+            cur = [ln]
+            cur_len = len(ln)
+        else:
+            cur.append(ln)
+            cur_len += len(ln)
+    if cur:
+        chunks.append("".join(cur))
+    return chunks
+
 
 def _as_int(v: Any) -> int | None:
     try:

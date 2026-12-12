@@ -10,6 +10,7 @@ import pytest
 from ccvt.analyze import load, paired, summarize, wilson_ci
 from ccvt.claude_client import (
     ClaudeRunner,
+    apply_prompt_cache_breakpoints,
     has_compaction_block,
     messages_chars,
     normalize_model,
@@ -17,6 +18,13 @@ from ccvt.claude_client import (
     split_turns,
 )
 from ccvt.config import UsageLedger, estimate_tokens
+from ccvt.harbor_agent import (
+    build_epoch_first_message,
+    extract_assistant_text,
+    extract_file_read_targets,
+    load_fork_state,
+    save_fork_state,
+)
 from ccvt.live_tasks import build_all_tasks, exec_env_tool
 from ccvt.runner import load_completed_keys
 from ccvt.tasks_attribution import (
@@ -245,3 +253,128 @@ def test_telephone_task_generator():
             assert "AUDIT_SHARD_RECORD" in p
     assert _norm_accounts("acct-02, ACCT-01") == ["ACCT-01", "ACCT-02"]
     assert _norm_code(" apr-1234-ab12 ") == "APR-1234-AB12"
+
+
+# ---------- Step 1 rigorous live-compaction harness upgrades ----------
+def test_prompt_cache_breakpoints_non_mutating_and_bounded():
+    sys_txt = "System instructions"
+    tools = [{"name": "run_bash", "input_schema": {}}, {"name": "done", "input_schema": {}}]
+    m0 = build_epoch_first_message(
+        "Solve task X",
+        [{"epoch": 1, "sid_lo": 0, "sid_hi": 4, "digest": "Epoch 1 summary"}],
+    )
+    msgs = [
+        m0,
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "hmm"},
+                {"type": "text", "text": "Plan: inspect tests"},
+                {"type": "tool_use", "id": "t1", "name": "run_bash", "input": {"command": "ls"}},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}],
+        },
+    ]
+    orig_snapshot = json.dumps(msgs)
+    csys, cmsgs, ctools = apply_prompt_cache_breakpoints(sys_txt, msgs, tools)
+    # Never mutates caller structures
+    assert json.dumps(msgs) == orig_snapshot
+    assert "cache_control" not in tools[-1]
+    # System + last tool + m0 epoch boundary + last user message = 4 breakpoints (Anthropic cap)
+    assert isinstance(csys, list) and csys[-1]["cache_control"] == {"type": "ephemeral"}
+    assert ctools is not None and ctools[-1]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in ctools[0]
+    assert cmsgs[0]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert cmsgs[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    # Thinking blocks never tagged
+    assert "cache_control" not in cmsgs[1]["content"][0]
+
+    # Count total breakpoints <= 4
+    def _count_cc(obj):
+        if isinstance(obj, dict):
+            return (1 if "cache_control" in obj else 0) + sum(_count_cc(v) for v in obj.values())
+        if isinstance(obj, list):
+            return sum(_count_cc(x) for x in obj)
+        return 0
+
+    assert _count_cc([csys, cmsgs, ctools]) == 4
+
+
+def test_runner_tracks_cached_input_tokens_in_last_message_size():
+    calls = []
+
+    class _CachedMessages:
+        def create(self, **kw):
+            calls.append(kw)
+            return NS(
+                content=[],
+                usage=NS(
+                    input_tokens=400,
+                    output_tokens=50,
+                    cache_read_input_tokens=80_000,
+                    cache_creation_input_tokens=2_000,
+                    iterations=None,
+                ),
+                stop_reason="end_turn",
+            )
+
+    client = NS(messages=_CachedMessages(), beta=NS(messages=_CachedMessages()))
+    r = ClaudeRunner("anthropic/claude-sonnet-5.5", provider="openrouter", client=client)
+    led = UsageLedger()
+    r.create(
+        system="sys",
+        messages=[{"role": "user", "content": "hi"}],
+        ledger=led,
+        enable_prompt_cache=True,
+    )
+    assert r.last_message_input_tokens == 82_400
+    assert led.cache_read_tokens == 80_000 and led.cache_creation_tokens == 2_000
+    assert isinstance(calls[-1]["system"], list) and calls[-1]["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_extract_assistant_text_and_epoch_message_immutability():
+    content = [
+        NS(type="thinking", thinking="internal"),
+        NS(type="text", text="Step 1: check Cargo.toml"),
+        NS(type="tool_use", id="u1", name="run_bash", input={"command": "cat Cargo.toml"}),
+        {"type": "text", "text": "Step 2: patch parser"},
+    ]
+    assert extract_assistant_text(content) == "Step 1: check Cargo.toml\nStep 2: patch parser"
+
+    e1 = {"epoch": 1, "sid_lo": 0, "sid_hi": 9, "digest": "Files: src/a.rs [#2]"}
+    e2 = {"epoch": 2, "sid_lo": 10, "sid_hi": 18, "digest": "Tests: 5/6 passed [#17]"}
+    m1 = build_epoch_first_message("Build X", [e1])
+    m2 = build_epoch_first_message("Build X", [e1, e2])
+    # Prefix blocks 0 and 1 remain byte-identical when epoch 2 is appended (prompt-cache friendly!)
+    assert m1["content"][0] == m2["content"][0]
+    assert m1["content"][1] == m2["content"][1]
+    assert len(m2["content"]) == 3 and "EPOCH 2" in m2["content"][2]["text"]
+
+
+def test_extract_file_read_targets_ignores_writes_and_heredocs():
+    reads = extract_file_read_targets("cd /app && sed -n 1,400p app.rb; cat src/types.rs src/decode.rs")
+    assert reads == ["app.rb:1,400p", "src/types.rs", "src/decode.rs"]
+    # Writes and sed -i must NOT be counted as reads
+    writes = extract_file_read_targets(
+        "cat > /app/foo.rs <<'EOF'\ncat should_not_count.rs\nEOF\nsed -i 's/a/b/' /app/bar.rs"
+    )
+    assert writes == []
+
+
+def test_fork_state_checkpoint_roundtrip(tmp_path):
+    fp = tmp_path / "ckpt" / "fork_state.json"
+    payload = {
+        "instruction": "Port app",
+        "messages": _conv(2),
+        "archive": {"0": {"step_id": 0, "assistant_plan": "inspect", "action": "ls", "observation": "ok"}},
+        "step_counter": 1,
+        "pending_steps_per_pair": [[0]],
+        "turns_used": 2,
+        "seen_file_reads": ["app.rb:1,400p"],
+    }
+    save_fork_state(fp, payload)
+    loaded = load_fork_state(fp)
+    assert loaded == payload
