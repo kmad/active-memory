@@ -294,6 +294,27 @@ def split_turns(messages: list[dict[str, Any]], keep_turns: int) -> tuple[list[d
     return messages[:cut], messages[cut:]
 
 
+def choose_keep_turns(
+    messages: list[dict[str, Any]],
+    max_keep_turns: int,
+    trigger_tokens: int,
+    *,
+    max_tail_fraction: float = 0.45,
+) -> int:
+    """Pick largest k in [0..max_keep_turns] whose kept tail stays below max_tail_fraction * trigger_tokens.
+
+    Preserves the fresh tip when small (coding edits/test output), while compacting giant observations in
+    one shot instead of leaving them in the tail and causing back-to-back double compactions.
+    """
+    n_pairs = (len(messages) - 1) // 2
+    budget_chars = int(trigger_tokens * max_tail_fraction * 3.5)
+    for k in range(min(max_keep_turns, n_pairs), 0, -1):
+        _, tail = split_turns(messages, k)
+        if messages_chars(tail) <= budget_chars:
+            return k
+    return 0
+
+
 def rebuild_with_compaction(
     blocks: list[dict[str, Any]], note: str, tail: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:

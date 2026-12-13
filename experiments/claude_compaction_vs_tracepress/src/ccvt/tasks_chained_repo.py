@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ccvt.claude_client import ClaudeRunner, content_to_dicts, messages_chars, split_turns
+from ccvt.claude_client import ClaudeRunner, choose_keep_turns, content_to_dicts, messages_chars, split_turns
 from ccvt.config import UsageLedger
 from ccvt.harbor_agent import (
     build_epoch_first_message,
@@ -50,9 +50,13 @@ class ChainedRepoTask:
     task_id: str
     domain: str
     seed: int
-    # Seed-specific contract parameters (kept in chat spec of Tickets 1 & 2, tested in Ticket 5 hidden grader)
+    # Seed-specific contract parameters delivered across Tickets 1-4 chat messages, tested in Ticket 5 hidden grader
     audit_tag_prefix: str
     fallback_policy: str
+    region_code: str
+    sla_tier: str
+    retention_days: int
+    checksum_salt: str
     fee_bps: int
     retry_cap: int
     quorum_threshold: int
@@ -99,6 +103,10 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
     task_id = f"{domain}_{seed_idx:02d}"
     audit_tag_prefix = f"{domain.upper()[:3]}-AUD-{rng.randint(100, 999)}"
     fallback_policy = rng.choice(["strict_reject", "clamp_zero", "defer_deadletter"])
+    region_code = rng.choice(["us-east-1", "eu-west-2", "ap-south-1", "us-west-2"])
+    sla_tier = rng.choice(["gold", "platinum", "enterprise", "critical"])
+    retention_days = rng.choice([30, 45, 90, 180, 365])
+    checksum_salt = f"salt-{rng.randint(1000, 9999)}-{domain[:2]}"
     fee_bps = rng.choice([25, 40, 75, 120, 150])
     retry_cap = rng.choice([2, 3, 4, 5])
     quorum_threshold = rng.choice([2, 3, 4])
@@ -108,15 +116,17 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
     clue_batch_limit = rng.choice([16, 24, 32, 48])
     clue_error_code = f"E_{domain.upper()}_{rng.randint(401, 499)}"
 
-    # Build 4 realistic verbose logs (~380 lines x ~240 chars = ~91K chars each -> ~26K tokens each!)
+    # Build 4 realistic verbose CI/incident logs (~700 lines x ~240 chars = ~168K chars / ~48K tokens each!)
+    # Attached inline to Tickets 1-4 (like CI/PagerDuty pastes) so every session triggers 4-5 real compactions at 50K
+    # and 1-2 real compactions at 150K regardless of grep vs cat habits.
     log1 = _make_verbose_log(
         rng,
         f"{domain}-ci-t1",
-        380,
+        700,
         [
             (
-                142,
-                f"2026-12-01T10:02:22.114Z [ERROR] service={domain} module=ci.verify "
+                312,
+                f"2026-12-01T10:05:12.114Z [ERROR] service={domain} module=ci.verify "
                 f"DIAGNOSTIC_NOTE: scale_factor={clue_currency_scale} MUST be used when normalizing "
                 f"integer units in core_normalize(); legacy code hardcoded 10.",
             )
@@ -125,11 +135,11 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
     log2 = _make_verbose_log(
         rng,
         f"{domain}-prod-t2",
-        380,
+        700,
         [
             (
-                215,
-                f"2026-12-01T10:03:35.802Z [ERROR] service={domain} module=gateway.trace "
+                415,
+                f"2026-12-01T10:06:55.802Z [ERROR] service={domain} module=gateway.trace "
                 f"INCIDENT_DETAIL: incoming requests carry control header '{clue_header_key}' "
                 f"and invalid payloads MUST raise ValueError('{clue_error_code}').",
             )
@@ -138,11 +148,11 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
     log3 = _make_verbose_log(
         rng,
         f"{domain}-bench-t3",
-        380,
+        700,
         [
             (
-                188,
-                f"2026-12-01T10:03:08.419Z [WARN] service={domain} module=batch.profiler "
+                388,
+                f"2026-12-01T10:06:28.419Z [WARN] service={domain} module=batch.profiler "
                 f"CAPACITY_LIMIT: max_batch_size={clue_batch_limit}; batches larger than this "
                 f"MUST be chunked in order before processing.",
             )
@@ -151,11 +161,11 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
     log4 = _make_verbose_log(
         rng,
         f"{domain}-fuzz-t4",
-        380,
+        700,
         [
             (
-                274,
-                f"2026-12-01T10:04:34.901Z [ERROR] service={domain} module=replay.fuzz "
+                474,
+                f"2026-12-01T10:07:54.901Z [ERROR] service={domain} module=replay.fuzz "
                 f"IDEMPOTENCY_BUG: duplicate event_id keys must be ignored on replay while preserving "
                 f"first-seen order and counting duplicates in stats['duplicates_skipped'].",
             )
@@ -269,6 +279,7 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
 
     # Hidden Ticket 5 acceptance test (injected only during grading — verifies ALL cross-ticket constraints!)
     hidden_test_code = (
+        "import hashlib\n"
         "import pytest\n"
         f"from {pkg}.integrate import run_audit_pipeline\n\n"
         "def test_ticket5_full_pipeline_and_conversational_contracts():\n"
@@ -280,6 +291,9 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
         "    out = run_audit_pipeline(headers, events)\n"
         f"    assert out['audit_tag'] == {f'{audit_tag_prefix}:audit'!r}\n"
         f"    assert out['fallback_policy'] == {fallback_policy!r}\n"
+        f"    assert out['region_code'] == {region_code!r}\n"
+        f"    assert out['sla_tier'] == {sla_tier!r}\n"
+        f"    assert out['retention_days'] == {retention_days}\n"
         f"    assert out['quorum_threshold'] == {quorum_threshold}\n"
         f"    assert out['attempts_allowed'] == {retry_cap}\n"
         "    assert out['duplicates_skipped'] == 1\n"
@@ -303,7 +317,9 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
         "    assert out['rejected_count'] == expected_rejected\n"
         f"    expected_chunks = (len(expected_nets) + {clue_batch_limit} - 1) // {clue_batch_limit}\n"
         "    assert out['batch_count'] == expected_chunks\n"
-        f"    assert out['quorum_met'] is (len(expected_nets) >= {quorum_threshold})\n\n"
+        f"    assert out['quorum_met'] is (len(expected_nets) >= {quorum_threshold})\n"
+        f"    expected_sig = hashlib.sha256(f\"{{{checksum_salt!r}}}:{{sum(expected_nets)}}:{{{region_code!r}}}\".encode()).hexdigest()[:12]\n"
+        "    assert out['audit_checksum'] == expected_sig\n\n"
         "def test_ticket5_bad_headers_still_raise():\n"
         f"    with pytest.raises(ValueError, match={clue_error_code!r}):\n"
         "        run_audit_pipeline({}, [{'event_id': 'e1', 'amount': 1}])\n"
@@ -352,12 +368,17 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
             "    return {'accepted': accepted, 'duplicates_skipped': dups}\n"
         ),
         f"{pkg}/integrate.py": (
+            "import hashlib\n"
             "from .core import core_normalize, apply_fee\n"
             "from .guard import validate_request\n"
             "from .batch import process_batches\n"
             "from .replay import replay_events\n\n"
             f"AUDIT_TAG_PREFIX = {audit_tag_prefix!r}\n"
             f"FALLBACK_POLICY = {fallback_policy!r}\n"
+            f"REGION_CODE = {region_code!r}\n"
+            f"SLA_TIER = {sla_tier!r}\n"
+            f"RETENTION_DAYS = {retention_days}\n"
+            f"CHECKSUM_SALT = {checksum_salt!r}\n"
             f"QUORUM_THRESHOLD = {quorum_threshold}\n\n"
             "def run_audit_pipeline(headers: dict[str, str], events: list[dict]) -> dict:\n"
             "    v = validate_request(headers, {'count': len(events)})\n"
@@ -374,16 +395,22 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
             "            continue\n"
             "        nets.append(apply_fee(core_normalize(amt)))\n"
             "    chunks = process_batches(nets)\n"
+            "    net_total = sum(nets)\n"
+            "    sig = hashlib.sha256(f'{CHECKSUM_SALT}:{net_total}:{REGION_CODE}'.encode()).hexdigest()[:12]\n"
             "    return {\n"
             "        'audit_tag': f\"{AUDIT_TAG_PREFIX}:{v['mode']}\",\n"
             "        'fallback_policy': FALLBACK_POLICY,\n"
+            "        'region_code': REGION_CODE,\n"
+            "        'sla_tier': SLA_TIER,\n"
+            "        'retention_days': RETENTION_DAYS,\n"
             "        'quorum_threshold': QUORUM_THRESHOLD,\n"
             "        'attempts_allowed': v['attempts_allowed'],\n"
             "        'duplicates_skipped': rep['duplicates_skipped'],\n"
-            "        'net_total': sum(nets),\n"
+            "        'net_total': net_total,\n"
             "        'rejected_count': rejected,\n"
             "        'batch_count': len(chunks),\n"
             "        'quorum_met': len(nets) >= QUORUM_THRESHOLD,\n"
+            "        'audit_checksum': sig,\n"
             "    }\n"
         ),
     }
@@ -394,15 +421,16 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
             "title": "Ticket 1 — Fix core normalization & basis-point fee math",
             "prompt": (
                 f"TICKET 1 ({pkg}/core.py):\n"
-                f"1. Inspect `logs/ci_ticket_1.log` completely (read the log to find the diagnostic note on `scale_factor`) "
-                f"and fix `core_normalize` in `{pkg}/core.py`.\n"
+                f"1. Review the attached CI log below (also saved at `logs/ci_ticket_1.log`) to find the diagnostic "
+                f"note on `scale_factor` and fix `core_normalize` in `{pkg}/core.py`.\n"
                 f"2. Implement `apply_fee(normalized_amount)` deducting `{fee_bps}` basis points using integer floor "
                 f"division: `normalized_amount - (normalized_amount * {fee_bps} // 10_000)`.\n"
                 f"3. Run `pytest -q tests/test_ticket_1.py` until green.\n\n"
                 f"IMPORTANT STAKEHOLDER ARCHITECTURAL NOTE (keep for later integration tickets — do NOT hardcode yet "
                 f"until Ticket 5): our downstream audit pipeline will require `audit_tag_prefix = {audit_tag_prefix!r}` "
                 f"and `quorum_threshold = {quorum_threshold}`.\n"
-                f"Once Ticket 1 passes, call `next_ticket` to receive Ticket 2."
+                f"Once Ticket 1 passes, call `next_ticket` to receive Ticket 2.\n\n"
+                f"--- ATTACHED CI LOG (ci_ticket_1.log) ---\n{log1}"
             ),
         },
         {
@@ -410,8 +438,8 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
             "title": "Ticket 2 — Request validation guard & retry policy",
             "prompt": (
                 f"TICKET 2 ({pkg}/guard.py):\n"
-                f"1. Inspect `logs/prod_ticket_2.log` to find the required incoming control header name and exact "
-                f"`ValueError` error code.\n"
+                f"1. Review the attached production incident log below to find the required incoming control header "
+                f"name and exact `ValueError` error code.\n"
                 f"2. Implement `validate_request(headers, payload)` in `{pkg}/guard.py` so missing/blank control header "
                 f"or empty/non-dict payload raises `ValueError(<error_code>)`, and valid inputs return "
                 f"`{{'ok': True, 'mode': str(headers[<header>]), 'attempts_allowed': {retry_cap}}}`.\n"
@@ -419,8 +447,9 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
                 f"IMPORTANT STAKEHOLDER ARCHITECTURAL NOTE (for Ticket 5 integration): for negative-amount events "
                 f"in the final audit pipeline, use `fallback_policy = {fallback_policy!r}` "
                 f"(`'clamp_zero'` appends 0 with 0 rejected; `'strict_reject'` or `'defer_deadletter'` skips the event "
-                f"and increments `rejected_count`).\n"
-                f"Once Ticket 2 passes, call `next_ticket` to receive Ticket 3."
+                f"and increments `rejected_count`), and tag records with `region_code = {region_code!r}`.\n"
+                f"Once Ticket 2 passes, call `next_ticket` to receive Ticket 3.\n\n"
+                f"--- ATTACHED PROD INCIDENT LOG (prod_ticket_2.log) ---\n{log2}"
             ),
         },
         {
@@ -428,11 +457,14 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
             "title": "Ticket 3 — Chunked batch processor",
             "prompt": (
                 f"TICKET 3 ({pkg}/batch.py):\n"
-                f"1. Inspect `logs/bench_ticket_3.log` to find the `max_batch_size` capacity limit.\n"
+                f"1. Review the attached profiler benchmark log below to find the `max_batch_size` capacity limit.\n"
                 f"2. Implement `process_batches(items)` in `{pkg}/batch.py` to split `items` into ordered chunks of at "
                 f"most `max_batch_size` (returning `[]` for empty input).\n"
-                f"3. Run `pytest -q tests/test_ticket_1.py tests/test_ticket_2.py tests/test_ticket_3.py` until green.\n"
-                f"Once Ticket 3 passes, call `next_ticket` to receive Ticket 4."
+                f"3. Run `pytest -q tests/test_ticket_1.py tests/test_ticket_2.py tests/test_ticket_3.py` until green.\n\n"
+                f"IMPORTANT STAKEHOLDER ARCHITECTURAL NOTE (for Ticket 5 integration): set `sla_tier = {sla_tier!r}` "
+                f"and `retention_days = {retention_days}` in the final audit pipeline output.\n"
+                f"Once Ticket 3 passes, call `next_ticket` to receive Ticket 4.\n\n"
+                f"--- ATTACHED BENCHMARK LOG (bench_ticket_3.log) ---\n{log3}"
             ),
         },
         {
@@ -440,11 +472,15 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
             "title": "Ticket 4 — Idempotent event replay",
             "prompt": (
                 f"TICKET 4 ({pkg}/replay.py):\n"
-                f"1. Inspect `logs/fuzz_ticket_4.log` for the exact idempotency bug specification.\n"
+                f"1. Review the attached fuzz replay log below for the exact idempotency bug specification.\n"
                 f"2. Implement `replay_events(events)` in `{pkg}/replay.py` to deduplicate by `event_id` preserving "
                 f"first-seen order and returning `{{'accepted': [...], 'duplicates_skipped': int}}`.\n"
-                f"3. Run `pytest -q tests/test_ticket_1.py tests/test_ticket_2.py tests/test_ticket_3.py tests/test_ticket_4.py`.\n"
-                f"Once Ticket 4 passes, call `next_ticket` to receive Ticket 5."
+                f"3. Run `pytest -q tests/test_ticket_1.py tests/test_ticket_2.py tests/test_ticket_3.py tests/test_ticket_4.py`.\n\n"
+                f"IMPORTANT STAKEHOLDER ARCHITECTURAL NOTE (for Ticket 5 integration): compute `audit_checksum` as "
+                f"`hashlib.sha256(f'{{checksum_salt}}:{{net_total}}:{{region_code}}'.encode()).hexdigest()[:12]` "
+                f"using `checksum_salt = {checksum_salt!r}` and the `region_code` from Ticket 2.\n"
+                f"Once Ticket 4 passes, call `next_ticket` to receive Ticket 5.\n\n"
+                f"--- ATTACHED FUZZ LOG (fuzz_ticket_4.log) ---\n{log4}"
             ),
         },
         {
@@ -453,8 +489,8 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
             "prompt": (
                 f"TICKET 5 ({pkg}/integrate.py — Final Integration):\n"
                 f"Implement `run_audit_pipeline(headers: dict[str, str], events: list[dict]) -> dict` in `{pkg}/integrate.py` "
-                f"combining ALL modules from Tickets 1-4 AND the stakeholder architectural constraints established earlier "
-                f"in Tickets 1 and 2:\n"
+                f"combining ALL modules from Tickets 1-4 AND ALL stakeholder architectural constraints established "
+                f"across Tickets 1, 2, 3, and 4:\n"
                 f"  1. Validate `headers` using `validate_request(headers, {{'count': len(events)}})` (letting ValueError propagate).\n"
                 f"  2. Deduplicate `events` with `replay_events(events)`.\n"
                 f"  3. For each accepted event: if `amount < 0`, apply the `fallback_policy` agreed in Ticket 2 "
@@ -462,15 +498,19 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
                 f"exclude from nets and `rejected_count += 1`). Otherwise compute `apply_fee(core_normalize(amount))`.\n"
                 f"  4. Chunk the resulting net amounts with `process_batches(nets)`.\n"
                 f"  5. Return a dict with exact keys:\n"
-                f"     - `audit_tag`: `f\"{{audit_tag_prefix}}:{{mode}}\"` using the Ticket 1 `audit_tag_prefix`\n"
-                f"     - `fallback_policy`: the Ticket 2 fallback policy string\n"
-                f"     - `quorum_threshold`: the Ticket 1 quorum threshold int\n"
+                f"     - `audit_tag`: `f\"{{audit_tag_prefix}}:{{mode}}\"` (Ticket 1 `audit_tag_prefix`)\n"
+                f"     - `fallback_policy`: Ticket 2 fallback policy string\n"
+                f"     - `region_code`: Ticket 2 region code string\n"
+                f"     - `sla_tier`: Ticket 3 SLA tier string\n"
+                f"     - `retention_days`: Ticket 3 retention days int\n"
+                f"     - `quorum_threshold`: Ticket 1 quorum threshold int\n"
                 f"     - `attempts_allowed`: from `validate_request`\n"
                 f"     - `duplicates_skipped`: from `replay_events`\n"
                 f"     - `net_total`: `sum(nets)`\n"
                 f"     - `rejected_count`: int\n"
                 f"     - `batch_count`: `len(chunks)`\n"
                 f"     - `quorum_met`: `bool(len(nets) >= quorum_threshold)`\n"
+                f"     - `audit_checksum`: `hashlib.sha256(f\"{{checksum_salt}}:{{net_total}}:{{region_code}}\".encode()).hexdigest()[:12]` (Ticket 4 `checksum_salt` + Ticket 2 `region_code`)\n"
                 f"Write a quick self-check script and run `pytest -q` to ensure zero regressions on Tickets 1-4, "
                 f"then call `done`."
             ),
@@ -483,6 +523,10 @@ def _build_domain_task(domain: str, seed_idx: int) -> ChainedRepoTask:
         seed=seed_idx,
         audit_tag_prefix=audit_tag_prefix,
         fallback_policy=fallback_policy,
+        region_code=region_code,
+        sla_tier=sla_tier,
+        retention_days=retention_days,
+        checksum_salt=checksum_salt,
         fee_bps=fee_bps,
         retry_cap=retry_cap,
         quorum_threshold=quorum_threshold,
@@ -653,8 +697,17 @@ def run_chained_repo_trial(
         else:
             materialize_repo(task, repo_dir)
             messages = [{"role": "user", "content": task.tickets[0]["prompt"]}]
-            archive = {}
-            step_counter = 0
+            # Archive Ticket 1 initial prompt (including attached CI log) as step 0 so Epoch 1 compacts it cleanly
+            archive = {
+                0: {
+                    "step_id": 0,
+                    "turn": 0,
+                    "assistant_plan": "",
+                    "action": "initial_ticket(ticket_1)",
+                    "observation": task.tickets[0]["prompt"],
+                }
+            }
+            step_counter = 1
             pending_steps_per_pair = []
             ticket_idx = 0
             pre_fork_turns = 0
@@ -691,10 +744,14 @@ def run_chained_repo_trial(
 
                 if is_tp:
                     n_pairs = (len(messages) - 1) // 2
-                    if n_pairs > keep_turns and est_tok >= trigger_tokens:
-                        head, tail = split_turns(messages, keep_turns)
+                    eff_keep = choose_keep_turns(messages, keep_turns, trigger_tokens)
+                    if n_pairs > eff_keep and est_tok >= trigger_tokens:
+                        head, tail = split_turns(messages, eff_keep)
                         n_head_pairs = (len(head) - 1) // 2
                         dropped_ids = [sid for ids in pending_steps_per_pair[:n_head_pairs] for sid in ids]
+                        # Include initial Ticket 1 prompt (step 0) in Epoch 1
+                        if digested_upto == 0 and 0 in archive and 0 not in dropped_ids:
+                            dropped_ids = [0] + dropped_ids
                         new_steps = [archive[i] for i in dropped_ids if i >= digested_upto]
                         if new_steps and engine is not None:
                             ct0 = time.time()
@@ -712,7 +769,7 @@ def run_chained_repo_trial(
                                 epoch_chars.append(len(ep_digest))
                                 summary_chars.append(sum(len(e["digest"]) for e in epoch_blocks))
                                 first = build_epoch_first_message(
-                                    task.tickets[0]["prompt"], epoch_blocks, enable_drill_down=use_drill
+                                    goal_header, epoch_blocks, enable_drill_down=use_drill
                                 )
                             else:
                                 digest = engine.compact_agent_steps(goal_header, new_steps, digest, ledger)
@@ -721,7 +778,7 @@ def run_chained_repo_trial(
                                 first = {
                                     "role": "user",
                                     "content": (
-                                        f"{task.tickets[0]['prompt']}\n\n"
+                                        f"{goal_header}\n\n"
                                         f"Compacted prior turns:\n{digest}"
                                     ),
                                 }

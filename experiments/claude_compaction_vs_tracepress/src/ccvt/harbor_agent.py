@@ -25,7 +25,7 @@ from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-from ccvt.claude_client import ClaudeRunner, content_to_dicts, messages_chars, split_turns
+from ccvt.claude_client import ClaudeRunner, choose_keep_turns, content_to_dicts, messages_chars, split_turns
 from ccvt.config import UsageLedger
 from ccvt.tracepress_engine import TracePressEngine
 
@@ -445,8 +445,9 @@ class CCVTHarborAgent(BaseAgent):
                 # TracePress history compaction at the matched token threshold
                 if is_tp:
                     n_pairs = (len(messages) - 1) // 2
-                    if n_pairs > self.keep_turns and est_tok >= self.trigger_tokens:
-                        head, tail = split_turns(messages, self.keep_turns)
+                    eff_keep = choose_keep_turns(messages, self.keep_turns, self.trigger_tokens)
+                    if n_pairs > eff_keep and est_tok >= self.trigger_tokens:
+                        head, tail = split_turns(messages, eff_keep)
                         n_head_pairs = (len(head) - 1) // 2
                         dropped_ids = [sid for ids in pending_steps_per_pair[:n_head_pairs] for sid in ids]
                         new_steps = [archive[i] for i in dropped_ids if i >= digested_upto]

@@ -11,6 +11,7 @@ from ccvt.analyze import load, paired, summarize, wilson_ci
 from ccvt.claude_client import (
     ClaudeRunner,
     apply_prompt_cache_breakpoints,
+    choose_keep_turns,
     has_compaction_block,
     messages_chars,
     normalize_model,
@@ -427,3 +428,19 @@ def test_fork_driver_checkpoint_discovery(tmp_path):
     ckpt.write_text("{}")
     assert find_latest_fork_checkpoint(tmp_path, "abundant/stripe-clone") == ckpt
     assert find_latest_fork_checkpoint(tmp_path, "abundant/ruby-rust-port") is None
+
+
+def test_choose_keep_turns_avoids_tail_overflow_double_compaction():
+    # Small recent turns -> keeps full keep_turns=2
+    small = _conv(4)
+    assert choose_keep_turns(small, max_keep_turns=2, trigger_tokens=50_000) == 2
+
+    # Giant 160K-char observation in the latest turn -> drops to k=0 so it compacts in one shot
+    big_latest = _conv(3)
+    big_latest[-1]["content"][0]["content"] = "x" * 160_000
+    assert choose_keep_turns(big_latest, max_keep_turns=2, trigger_tokens=50_000) == 0
+
+    # Giant observation in turn -2, small latest turn -> keeps k=1 (fresh tip intact!) and compacts the giant turn
+    big_prev = _conv(3)
+    big_prev[-3]["content"][0]["content"] = "x" * 160_000
+    assert choose_keep_turns(big_prev, max_keep_turns=2, trigger_tokens=50_000) == 1
