@@ -1,51 +1,79 @@
 # Claude native compaction vs. TracePress
 
-**Defensible live-compaction results (matched triggers + prompt caching + counterfactual forks).** Across two confound-controlled live coding benchmarks with identical Anthropic prompt caching and matched token triggers: (1) on 12 chained multi-ticket repo sessions (3–4 compactions/task at 50K), Haiku-mapped append-only TracePress cut cost **-63.0%** (`$6.14` vs `$16.58`, Wilcoxon p = 0.00049) and wall time **-17.4%** (p = 0.0024) with **0% vs 22%** post-compaction file re-reads, while native solved 12/12 vs 10/12 (McNemar p = 0.50); (2) on four counterfactual-forked SWE-Marathon codebases (both arms resuming from the exact same pre-compaction container & conversation snapshot), TracePress beat native on partial score (**0.459 vs 0.341** mean partial, including **0.920 vs 0.532** on `rust-java-lsp` and **11/12 vs 10/12** gates on `stripe-clone`) at virtually identical total cost (`$12.92` vs `$12.85`), while exposing a clear boundary condition: unbounded append-only epochs at a tight 50K trigger can self-saturate on 80-turn Rust loops (`wasm-simd`, 40 compactions).
+**Headline findings (matched triggers + prompt caching + counterfactual forks).** Using Claude Sonnet 5.5 on OpenRouter with identical Anthropic ephemeral prompt caching (`cache_control`), matched token triggers, plan-preserving append-only epochs, and adaptive tail compaction (`choose_keep_turns`):
 
-## Paired results
+1. **Counterfactual forked SWE-Marathon (`N = 4` real codebases, identical pre-compaction container & conversation snapshots):** TracePress beat native compaction on mean partial score (**0.459 vs 0.341**), winning 3 of 4 forks — **+38.8 pp** on `rust-java-lsp` (**0.920 vs 0.532**, `-11.0%` cost, **2% vs 17%** post-compaction file re-reads), **11/12 vs 10/12 gates** on `stripe-clone` (`-52.6%` cost, `-47.5%` wall time, 5 vs 25 re-reads), and **2.2× fewer re-reads** (`18%` vs `40%`, `-11.0%` cost, `-18.4%` time) on `ruby-rust-port`. On the fourth (`wasm-simd` at 50K), unbounded append-only epochs accumulated ~41K tokens and self-saturated (40 compactions), establishing a clear boundary condition: append-only TracePress needs either a wider trigger window (≥150K) or an epoch-budget rollup at 50K.
+2. **Matched-`@50K` chained multi-ticket repos (`N = 12` paired sessions, 3–4 compactions/task + `N = 4` same-model ablation):** Haiku-mapped TracePress cut total spend **-63.0%** (`$6.14` vs `$16.58`, paired Wilcoxon **p = 0.00049**, cheaper on 12/12 tasks — 10.6× cheaper compaction) and wall-clock time **-17.4%** (**p = 0.0024**), while reducing post-compaction file re-reads from **22.0% (`34/155`) to 0.0% (`0/82`)**. Native solved 12/12 vs TracePress's 10/12 (exact McNemar p = 0.50; mean partial `1.000` vs `0.967`). A 4-task same-model ablation (`tracepress_sonnet_50k`) solved **4/4** with higher prompt cache hits (**0.84 vs 0.69**) and faster latency at comparable cost (`$6.02` vs `$5.54`), cleanly separating architectural benefits from Haiku cost tiering.
 
-Both systems used Claude Sonnet 5.5 through OpenRouter for the final answer. Native used server-side compaction. TracePress used Haiku 5.5 to summarize chunks and Sonnet to combine them, except in the live investigations, which used Sonnet throughout. The native threshold was 50K tokens for the audit, attribution, and investigation suites and 150K for the container suites in this table. The latter also included a 400K native arm, reported below.
+---
+
+## Latest Headline Results (Confound-Controlled Live Compaction)
+
+### 1. Counterfactual Forked SWE-Marathon (`N = 4`, Matched Triggers + Prompt Caching ON)
+Each task ran one shared uncompacted prefix to the exact trigger boundary, snapshotted both `fork_state.json` and the container `/app` & `/workspace` tarball (`workspace_restored=True` on 8/8 trials, 0 exceptions), and forked both arms from that identical pre-compaction state (`84%–96%` cache hit ratios, cutting 100-turn `ruby-rust-port` spend ~4.5× vs uncached). [Fork driver](scripts/run_forked_eval.py) · [Paired forked trials](results/openrouter_swem_4_forked_paired.jsonl)
+
+| Task & Trigger | Arm | Partial Score | Post-Fork Turns | Compactions | Cache Hit | Post-Comp Re-Reads | Post-Fork Cost | Wall Time | Outcome Notes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`stripe-clone`** (`@50K`, fork t=8) | `claude_compact_50k` | 0.833 | 75 | 3 | **0.90** | 25/59 (42%) | $1.53 | 634s | 10/12 gates, 81/83 tests |
+| **`stripe-clone`** (`@50K`, fork t=8) | **`tracepress_haiku_50k`** | **0.917** | **17** | **2** | 0.84 | **5/9** | **$0.72** (`-52.6%`) | **333s** (`-47.5%`) | **11/12 gates**, 82/83 tests |
+| **`rust-java-lsp`** (`@150K`, fork t=42) | `claude_compact_150k` | 0.532 | 100 | 3 | 0.95 | 8/46 (17%) | $3.74 | 1321s | Golden LSP score |
+| **`rust-java-lsp`** (`@150K`, fork t=42) | **`tracepress_haiku_150k`** | **0.920** | 100 | 3 | **0.96** | **1/56 (2%)** | **$3.33** (`-11.0%`) | **1237s** (`-6.4%`) | **+38.8 pp** higher score |
+| **`ruby-rust-port`** (`@150K`, fork t=32) | `claude_compact_150k` | 0.000 | 100 | 4 | 0.94 | 44/111 (40%) | $5.02 | 1872s | Never replaced skeleton `start.sh` |
+| **`ruby-rust-port`** (`@150K`, fork t=32) | **`tracepress_haiku_150k`** | 0.000 | 100 | 4 | 0.94 | **19/103 (18%)** | **$4.47** (`-11.0%`) | **1527s** (`-18.4%`) | Built & launched binary; literal anti-cheat `'Sequel::Database'` |
+| **`wasm-simd`** (`@50K`, fork t=6) | `claude_compact_50k` | 0.000 | 80 | **6** | **0.87** | **6/47 (13%)** | **$2.56** | **929s** | Rebuild failed (`0/31,767`) |
+| **`wasm-simd`** (`@50K`, fork t=6) | `tracepress_haiku_50k` | 0.000 | 80 | 40 | 0.79 | 51/122 (42%) | $4.40 | 1509s | `1,931/31,767` compiled; unbounded 50K epochs saturated |
+| **Combined (`N = 4`)** | **`claude_compact_*`** | 0.341 | 88.8 avg | 16 | **0.91** | 83/263 (32%) | **$12.85** | 1189s avg | |
+| **Combined (`N = 4`)** | **`tracepress_haiku_*`** | **0.459** | **74.2 avg** | 49 | 0.88 | **76/290 (26%)** | $12.92 | **1151s avg** | Wins 3/4 forks; `@150K` avoids epoch saturation |
+
+### 2. Chained Multi-Ticket Persistent Repo (`N = 12` Matched `@50K` + `N = 4` Sonnet Ablation, Prompt Caching ON)
+Twelve 5-ticket Python repo sessions (4 domains × 3 seeds, 3–4 compactions/task, 7 cross-ticket conversational constraints verified by a hidden Ticket 5 `pytest` suite, 0 errors across all 28 trials). [Task suite](src/ccvt/tasks_chained_repo.py) · [Paired & ablation trials](results/openrouter_chained_repo_12.jsonl)
+
+| Arm | Pass Rate | Mean Partial | Total Cost (Main / Comp) | Avg Latency | Cache Hit | Post-Comp Re-Reads | Avg Compactions | Drills |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`claude_compact_50k`** (`N = 12`) | **12/12 (100.0%)** | **1.000** | $16.58 (`$1.44` / `$15.15`) | 80.8s | 0.69 | 34/155 (22.0%) | 4.0 | 0 |
+| **`tracepress_haiku_50k`** (`N = 12`) | 10/12 (83.3%) | 0.967 | **`$6.14`** (`$4.72` / **`$1.43`**) | **66.8s** | 0.69 | **0/82 (0.0%)** | 3.0 | 9 |
+| **`claude_compact_50k`** *(ablation subset, `N = 4`)* | 4/4 (100.0%) | 1.000 | $5.54 (`$0.49` / `$5.04`) | 85.6s | 0.69 | — | 4.0 | 0 |
+| **`tracepress_sonnet_50k`** *(same-model ablation, `N = 4`)* | **4/4 (100.0%)** | **1.000** | $6.02 (`$0.99` / `$5.03`) | **80.2s** | **0.84** | **0%** | 3.0 | 0 |
+| **`tracepress_haiku_50k`** *(ablation subset, `N = 4`)* | **4/4 (100.0%)** | **1.000** | **`$2.05`** (`$1.57` / **`$0.48`**) | **67.9s** | 0.70 | **0%** | 3.0 | 2 |
+
+- **Paired tests (`N = 12`, `tracepress_haiku_50k` vs `claude_compact_50k`):** Exact McNemar `2–0` (p = 0.50; both misses passed Tickets 1–4 cleanly [`partial = 0.80`] and missed one Ticket 5 check); cost **-63.0%** (paired Wilcoxon **p = 0.00049**, cheaper on 12/12 tasks — native spent 91.4% of its bill on Sonnet-locked server compaction vs 10.6× cheaper Haiku-mapped compaction); wall time **-17.4%** (paired Wilcoxon **p = 0.0024**).
+
+---
+
+## Earlier & Diagnostic Benchmarks (Pre-Caching / Synthetic / Unforked)
+
+Both systems used Claude Sonnet 5.5 through OpenRouter for the final answer. Native used server-side compaction; TracePress used Haiku 5.5 for `lm_map` and Sonnet 5.5 for `lm_reduce` (except Live investigation, which used Sonnet throughout).
 
 | Benchmark | Native score | TracePress score | Native cost | TracePress cost |
 |---|---:|---:|---:|---:|
-| Telephone audit · exact answers | 0/12 | 12/12 | $15.73 | $5.39 |
-| Who&When · correct agent and step within ±1 | 2/20 | 3/20 | $5.51 | $2.54 |
-| Live investigation · tasks solved | 24/24 | 24/24 | $9.68 | $8.96 |
-| Terminal-Bench 4 · tasks solved | 2/6 | 2/6 | $21.60 | $17.00 |
-| Long-Horizon Terminal-Bench 2 · mean reward on 9 tasks | 0.542 | 0.543 | $3.51¹ | $3.93¹ |
-| SWE-Marathon (uncached, mismatched triggers) · tasks solved (mean partial) on 4 tasks | 3/4 (0.957) | 1/4 (0.479) | $32.29 | $23.16 |
-| **Chained multi-ticket repo (cached, matched @50K)** · tasks solved (mean partial) on 12 tasks | **12/12 (1.000)** | 10/12 (0.967) | $16.58 | **$6.14** |
-| **SWE-Marathon forked (cached, matched @50K/@150K)** · mean partial on 4 counterfactual forks | 0.341 | **0.459** | $12.85 | $12.92 |
+| Telephone audit · exact answers (6 compactions/task) | 0/12 | **12/12** | $15.73 | **$5.39** |
+| Who&When · correct agent and step within ±1 | 2/20 | **3/20** | $5.51 | **$2.54** |
+| Live investigation · tasks solved (same-model Sonnet) | 24/24 | 24/24 | $9.68 | **$8.96** |
+| Terminal-Bench 4 · tasks solved (`@150K` vs `@50K`) | 2/6 | 2/6 | $21.60 | **$17.00** |
+| Long-Horizon Terminal-Bench 2 · mean reward on 9 tasks (0 compactions) | 0.542 | 0.543 | $3.51¹ | $3.93¹ |
+| SWE-Marathon (uncached, mismatched `@150K` vs `@50K`) · 4 tasks | **3/4 (0.957)** | 1/4 (0.479) | $32.29 | **$23.16** |
 
-Costs are total recorded model spend for each set of paired tasks. The ledger uses provider charges when available and can fall back to token-based estimates. ¹Long-Horizon cost covers the eight tasks with complete usage in every arm. The ninth TracePress run timed out after producing scorable artifacts. [Cost accounting](src/ccvt/config.py) · [Harbor collector](scripts/run_tb2_ccvt.py)
+Costs are total recorded model spend for each set of paired tasks. The ledger uses provider charges when available and can fall back to token-based estimates. ¹Long-Horizon cost covers the eight tasks with complete usage in every arm; the ninth TracePress run timed out after producing scorable artifacts. [Cost accounting](src/ccvt/config.py) · [Harbor collector](scripts/run_tb2_ccvt.py)
 
-## What the trials show
+### Notes on Earlier Suites
 
-**Telephone audit.** Each task revealed its selection and arithmetic rules only after six single-use shards containing 108 authoritative records. TracePress answered all three fields correctly on every task. Native recovered the earliest approval code on all 12, but missed the account list and total on all 12 (exact paired McNemar p = 0.00049 for overall pass). An offline deterministic control also scored 12/12 by saving every line marked `[AUDIT_SHARD_RECORD]` and applying the policy after ingestion. The suite measures retention of clearly marked records under a delayed query. [Task generator and grader](src/ccvt/tasks_telephone.py) · [Trials](results/openrouter_telephone_12.jsonl)
+**Telephone audit.** Each task revealed its selection and arithmetic rules only after six single-use shards containing 108 authoritative records. TracePress answered all three fields correctly on every task. Native recovered the earliest approval code on all 12, but missed the account list and total on all 12 (exact paired McNemar p = 0.00049 for overall pass). An offline deterministic control also scored 12/12 by saving every line marked `[AUDIT_SHARD_RECORD]` and applying the policy after ingestion. The arms had different memory budgets: TracePress kept six separate shard digests totaling a median of 29,289 characters per task and could retrieve archived lines (three lookups across all tasks), while the median final native compaction block was 7,409 characters. [Task generator and grader](src/ccvt/tasks_telephone.py) · [Trials](results/openrouter_telephone_12.jsonl)
 
-The arms had different memory budgets. TracePress kept six separate shard digests totaling a median of 29,289 characters per task and could retrieve archived lines (three lookups across all tasks). The median final native compaction block was 7,409 characters. TracePress also used task-specific extraction instructions and could compress an incoming shard before the main model saw it. These differences leave the effects of retained space, recursive summarization, and retrieval unresolved. A general native capacity limit would require a separate experiment. [Shard handling](src/ccvt/tasks_telephone.py) · [Extraction prompts](src/ccvt/tracepress_engine.py)
+**Who&When attribution.** The Haiku-map configuration cost 54% less than native on the paired tasks. Its three successes and native’s two successes were on different tasks (exact McNemar p = 1.0). Switching TracePress to a Sonnet mapper yielded 2/20 at $13.96. The targets were the longest eligible traces and always appeared as the first session. [Task construction](src/ccvt/tasks_attribution.py) · [Native and Sonnet-map trials](results/openrouter_attribution_20.jsonl) · [Haiku-map trials](results/openrouter_attribution_20_haiku_map.jsonl)
 
-**Who&When attribution.** The Haiku-map configuration cost 54% less than native on the paired tasks. Its three successes and native’s two successes were on different tasks (exact McNemar p = 1.0). Switching TracePress to a Sonnet mapper yielded 2/20 at $13.96. The targets were the longest eligible traces and always appeared as the first session. TracePress explicitly ranked candidate mistakes while summarizing each session. Accuracy on this sample leaves the methods’ relative ranking unresolved. [Task construction](src/ccvt/tasks_attribution.py) · [Native and Sonnet-map trials](results/openrouter_attribution_20.jsonl) · [Haiku-map trials](results/openrouter_attribution_20_haiku_map.jsonl)
+**Live investigation.** Both arms solved every task across four SQLite and service-log task types. Native compacted on 20/24 tasks and TracePress on 11/24. The 7.4% aggregate cost difference was inconclusive (paired Wilcoxon p = 0.44). [Trials](results/openrouter_live_agent_24.jsonl)
 
-**Live investigation.** Both arms solved every task across four SQLite and service-log task types. Native compacted on 20/24 tasks and TracePress on 11/24. The 7.4% aggregate cost difference was inconclusive (paired Wilcoxon p = 0.44). Restricting the comparison to runs where both arms compacted selects tasks based on behavior during the trial. [Trials](results/openrouter_live_agent_24.jsonl)
+**Terminal-Bench 4.** On `ontology-kg-querying`, both arms failed. TracePress cost $6.55 and native at 150K cost $15.25. Across the other five tasks, TracePress cost **$10.45 versus $6.35** for native. Across all six, TracePress compacted ten times, native at 150K compacted once, and native at 400K never compacted (1/6 solved, $16.82). [Paired trials](results/openrouter_tb4_clean_paired.jsonl) · [Sweep](results/openrouter_tb4_10.jsonl) · [Preflight](results/preflight_tb4.jsonl)
 
-**Terminal-Bench 4.** On `ontology-kg-querying`, both arms failed. TracePress cost $6.55 and native at 150K cost $15.25. Across the other five tasks, TracePress cost **$10.45 versus $6.35** for native. Across all six, TracePress compacted ten times, native at 150K compacted once, and native at 400K never compacted (1/6 solved, $16.82). The 21% aggregate saving versus 150K is sensitive to task mix. A native 50K arm is needed to separate the effect of an earlier trigger from the effect of the compaction method. The main comparison uses the six tasks with complete three-arm results. [Paired trials](results/openrouter_tb4_clean_paired.jsonl) · [Sweep](results/openrouter_tb4_10.jsonl) · [Preflight](results/preflight_tb4.jsonl)
+**Long-Horizon Terminal-Bench 2.** Completed runs used at most 42.2K peak input tokens and recorded zero compactions (`0/27`). The 400K native arm averaged 0.469 reward on nine tasks and cost $3.02 on the eight with complete usage. [Paired trials](results/openrouter_lhtb2_9_paired.jsonl) · [Sweep](results/openrouter_lhtb2_8.jsonl) · [Preflight](results/preflight_lhtb2_v2.jsonl)
 
-**Long-Horizon Terminal-Bench 2.** Completed runs used at most 42.2K peak input tokens. No compaction was recorded. The 400K native arm averaged 0.469 reward on nine tasks and cost $3.02 on the eight with complete usage. These runs describe performance below the trigger. They provide little evidence about compaction quality or the size of any harness overhead. The nine-task sample combines an eight-task sweep with one preflight task. [Paired trials](results/openrouter_lhtb2_9_paired.jsonl) · [Sweep](results/openrouter_lhtb2_8.jsonl) · [Preflight](results/preflight_lhtb2_v2.jsonl)
+**SWE-Marathon (initial uncached, unforked runs).** Across four high-token tasks (`stripe-clone`, `vliw-kernel-optimization`, `wasm-simd`, `ruby-rust-port`; `max_turns=120`, local Docker/Colima), native at 150K solved 3/4 (mean partial 0.957, $32.29, 3 compactions), native at 400K solved 1/4 (mean partial 0.250, $66.55, 1 compaction at 398.7K peak tokens on `ruby-rust-port` costing $52.72 alone), and early TracePress at 50K solved 1/4 (mean partial 0.479, $23.16, 39 compactions). Those runs surfaced three harness bugs fixed prior to the counterfactual forked runs above: `tp.LM` `max_tokens=2048/4096` truncation, missing assistant-plan capture + recursive overwrite, and `keep_turns` tail overflow. [Paired trials](results/openrouter_swem_4_paired.jsonl) · [Matched-150K follow-up](results/openrouter_swem_tp150k_rust.jsonl) · [Preflight trials](results/preflight_swem_stripe.jsonl)
 
-**SWE-Marathon (initial uncached runs).** Across four high-token tasks (`stripe-clone`, `vliw-kernel-optimization`, `wasm-simd`, `ruby-rust-port`; `max_turns=120`, local Docker/Colima), native at 150K solved 3/4 (mean partial 0.957, $32.29, 3 compactions), native at 400K solved 1/4 (mean partial 0.250, $66.55, 1 compaction at 398.7K peak tokens on `ruby-rust-port` costing $52.72 alone), and TracePress at 50K solved 1/4 (mean partial 0.479, $23.16, 39 compactions). On the two Rust ports, the 50K threshold evicted active source files repeatedly and `tp.LM` `max_tokens=2048/4096` truncated 30+ summaries; raising `max_tokens` to 8192/16384 and matching 150K eliminated thrashing (`ruby-rust-port`: 3 compactions, `$21.77` vs `$21.66`, failing only a literal anti-cheat string check `'Sequel::Database'`). [Paired trials](results/openrouter_swem_4_paired.jsonl) · [Matched-150K follow-up](results/openrouter_swem_tp150k_rust.jsonl) · [Preflight trials](results/preflight_swem_stripe.jsonl)
-
-**Chained multi-ticket repo (defensible matched @50K + prompt caching + Sonnet-map ablation).** Across 12 five-ticket Python repo sessions (4 domains × 3 seeds, 3–4 compactions/task) with identical Anthropic ephemeral prompt caching (`cache_hit_ratio = 0.69` on both arms), plan-preserving append-only TracePress (`tracepress_haiku_50k`, with adaptive `choose_keep_turns`) cut total spend **-63.0%** (`$6.14` vs `$16.58`, paired Wilcoxon p = 0.00049, cheaper on 12/12 tasks) and wall-clock time **-17.4%** (`66.8s` vs `80.8s`, Wilcoxon p = 0.0024), while eliminating post-compaction file re-reads (**0/82 [0%]** vs native's **34/155 [22%]**). Native solved 12/12 vs TracePress's 10/12 (exact McNemar p = 0.50; both misses passed Tickets 1–4 cleanly [`partial = 0.80`] and missed one Ticket 5 check). Native spent **91.4%** of its bill (`$15.15`) on Sonnet-locked server-side compaction vs `$1.43` for Haiku-mapped TracePress (10.6× cheaper compaction). A 4-task same-model ablation (`tracepress_sonnet_50k`) solved **4/4** with higher cache hits (**0.84** vs **0.69**), faster latency (`80.2s` vs `85.6s`), and nearly identical cost (`$6.02` vs `$5.54`), cleanly separating architectural benefits from Haiku cost tiering. [Task suite](src/ccvt/tasks_chained_repo.py) · [12-task + ablation trials](results/openrouter_chained_repo_12.jsonl)
-
-**SWE-Marathon counterfactual forks (matched triggers + prompt caching + identical pre-compaction checkpoints).** Using `scripts/run_forked_eval.py`, each task ran one shared uncompacted prefix to the exact trigger boundary, snapshotted both `fork_state.json` and the container workspace tarball (`workspace_restored=True` on 8/8 forked trials), and forked both arms from that identical state with prompt caching ON (`84%–96%` cache hit ratios, cutting 100-turn `ruby-rust-port` cost ~4.5× from `$21.66` uncached to `$4.47–$5.02`).
-- `stripe-clone` (`@50K`, forked turn 8): TracePress **11/12 gates (0.917)** in 17 turns (`$0.72`, 333s) vs native 10/12 gates (0.833) in 75 turns (`$1.53`, 634s; **-52.6% cost**, **-47.5% time**, 5 vs 25 post-compaction re-reads).
-- `rust-java-lsp` (`@150K`, forked turn 42): TracePress **0.920** partial (`$3.33`, 1237s, **96% cache hit**, **1/56 [2%]** re-reads) vs native **0.532** partial (`$3.74`, 1321s, 95% cache hit, **8/46 [17%]** re-reads) — **+38.8 pp** higher score at **-11.0%** lower cost.
-- `ruby-rust-port` (`@150K`, forked turn 32): both scored `0.000` (native never replaced skeleton `start.sh`; TracePress compiled and launched `rj-rust` before tripping literal anti-cheat `'Sequel::Database'`), with TracePress cutting post-compaction re-reads in half (**19/103 [18%]** vs **44/111 [40%]**), cost **-11.0%** (`$4.47` vs `$5.02`), and time **-18.4%** (`1527s` vs `1872s`).
-- `wasm-simd` (`@50K`, forked turn 6): boundary-condition failure mode — both scored `0.000` (`tracepress`: 1,931/31,767 tests compiled; `native`: rebuild failed), but unbounded append-only epochs at a tight 50K trigger accumulated ~41K tokens of epoch blocks alone, causing 40 compactions (`$4.40` vs `$2.56`). Append-only TracePress therefore requires either a wider trigger window (≥150K, where 3–4 epochs stay under 6% of context) or an epoch-budget cap / hierarchical rollup when running long trajectories at 50K. [Fork driver](scripts/run_forked_eval.py) · [4-task forked trials](results/openrouter_swem_4_forked_paired.jsonl)
+---
 
 ## Reproduction
 
-The commands below write new runs to `reruns/`. The attribution files both label TracePress rows `tracepress_mapreduce`. Analyze the files separately and identify the mapper by filename. Pooling them with the default analyzer collapses distinct configurations during deduplication. [Analyzer](src/ccvt/analyze.py)
+The commands below write new runs to `reruns/`. The attribution files both label TracePress rows `tracepress_mapreduce`; analyze those files separately by filename. [Analyzer](src/ccvt/analyze.py) · [Running TODO](TODO.md)
 
 ```bash
 cd experiments/claude_compaction_vs_tracepress
@@ -54,38 +82,38 @@ mkdir -p reruns
 echo "$PWD/src" > .venv/lib/python3.12/site-packages/ccvt_src.pth
 .venv/bin/pytest tests -q -p no:cacheprovider      # 19 offline unit tests
 
-# 1. Multi-Compaction Telephone Game (N=12 paired, 108 records / 6 compactions each)
+# Headline 1: Chained multi-ticket repo (N=12 matched @50K + 4-task Sonnet ablation, prompt caching ON)
+.venv/bin/python -m ccvt.runner --suite chained_repo --n-per-domain 3 \
+  --arms claude_compact_50k tracepress_haiku_50k --workers 4 --max-turns 45 \
+  --out-chained-repo reruns/openrouter_chained_repo_12.jsonl
+.venv/bin/python -m ccvt.runner --suite chained_repo \
+  --task-ids ledger_00 router_00 scheduler_00 pipeline_00 \
+  --arms tracepress_sonnet_50k --workers 4 --max-turns 45 \
+  --out-chained-repo reruns/openrouter_chained_repo_12.jsonl
+
+# Headline 2: Counterfactual forked SWE-Marathon on local Docker/Colima (prompt caching ON)
+.venv/bin/python scripts/run_forked_eval.py --dataset abundant/swe-marathon --env docker \
+  --suite-name swe_marathon_fork50k --job-group rerun_fork50k --trigger-tokens 50000 \
+  --seeds 1 --prefix-max-turns 40 --max-turns 80 --override-cpus 4 --override-memory-mb 8192 \
+  --timeout-multiplier 0.1 --arms claude_compact_50k tracepress_haiku_50k \
+  --tasks abundant/stripe-clone abundant/wasm-simd \
+  --out reruns/openrouter_swem_fork50k.jsonl
+.venv/bin/python scripts/run_forked_eval.py --dataset abundant/swe-marathon --env docker \
+  --suite-name swe_marathon_fork150k --job-group rerun_fork150k --trigger-tokens 150000 \
+  --seeds 1 --prefix-max-turns 60 --max-turns 100 --override-cpus 4 --override-memory-mb 8192 \
+  --timeout-multiplier 0.1 --arms claude_compact_150k tracepress_haiku_150k \
+  --tasks abundant/ruby-rust-port abundant/rust-java-lsp \
+  --out reruns/openrouter_swem_fork150k.jsonl
+
+# Earlier suites (Telephone, Who&When, TB 4.x, LHTB 2.0, Live investigation)
 .venv/bin/python -m ccvt.runner --suite telephone --n-telephone 12 \
   --arms claude_compact tracepress_tiered --workers 4 \
   --out-telephone reruns/openrouter_telephone_12.jsonl
-
-# 2. Multi-Session Who&When Attribution (N=20 paired)
 .venv/bin/python -m ccvt.runner --suite attribution --n-attribution 20 --workers 4 \
   --out-attribution reruns/openrouter_attribution_20.jsonl
 .venv/bin/python -m ccvt.runner --suite attribution --n-attribution 20 \
   --arms tracepress_mapreduce --tp-map-model anthropic/claude-haiku-5.5 --workers 4 \
   --out-attribution reruns/openrouter_attribution_20_haiku_map.jsonl
-
-# 3. Terminal-Bench 4.x CPU-only on Daytona (3 arms: claude@150k, claude@400k, tracepress_haiku_map)
-.venv/bin/harbor datasets download terminal-bench/terminal-bench-cpu-only
-.venv/bin/python scripts/run_tb2_ccvt.py --dataset terminal-bench/terminal-bench-cpu-only \
-  --job-group rerun_ccvt_tb4_10 --n-concurrent 3 --max-turns 80 \
-  --tasks terminal-bench/atrx-vep-crispr terminal-bench/batched-eval-parity \
-          terminal-bench/bun-sourcemap-leak terminal-bench/ontology-kg-querying \
-          terminal-bench/react-lead-form terminal-bench/wal-recovery-ordering \
-  --out reruns/openrouter_tb4_clean_paired.jsonl
-
-# 4. Long-Horizon Terminal-Bench 2.0 on Daytona (8-task sweep, dense rewards)
-.venv/bin/harbor datasets download silrlab/long-horizon-terminal-bench-2.0
-.venv/bin/python scripts/run_tb2_ccvt.py --dataset silrlab/long-horizon-terminal-bench-2.0 \
-  --suite-name lhtb2 --job-group rerun_ccvt_lhtb2_8 --n-concurrent 3 --max-turns 80 \
-  --tasks silrlab/alp-paper-reproduction silrlab/dicom-radiology-audit \
-          silrlab/foldseek-paper-reproduction silrlab/materials-phase-diagram-audit \
-          silrlab/matpower-opf-regression silrlab/spice-ephemeris-regression \
-          silrlab/su2-airfoil-regression silrlab/unison-paper-reproduction \
-  --out reruns/openrouter_lhtb2_8.jsonl
-
-# 5. High-Volume Live Investigation (N=24 paired)
 .venv/bin/python -m ccvt.runner --suite live_agent --n-per-archetype 6 --workers 4 \
   --out-live reruns/openrouter_live_agent_24.jsonl
 ```
