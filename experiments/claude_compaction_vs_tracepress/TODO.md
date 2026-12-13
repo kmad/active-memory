@@ -31,8 +31,9 @@ Goal: Produce a defensible, confound-free head-to-head comparison of **TracePres
 - [ ] **2.2 Matched-threshold SWE-Marathon pilot (`N = 3` cached tasks: `stripe-clone`, `ruby-rust-port`, `rust-java-lsp`)**
   - Run matched `@50k` (`claude_compact_50k` vs `tracepress_haiku_50k`) and matched `@150k` (`claude_compact_150k` vs `tracepress_haiku_150k`), starting Colima first (`colima start`).
   - Verify zero recursive decay, non-zero cache hits on both arms, and lower post-compaction re-read rates.
-- [ ] **2.3 Forked-trajectory verification**
-  - Build container-snapshot + `fork_state.json` driver (`scripts/run_forked_eval.py`) to eliminate pre-compaction variance on 3 tasks × 2 seeds.
+- [x] **2.3 Forked-trajectory driver (`scripts/run_forked_eval.py` + `harbor_agent.py` workspace tar snapshots)**
+  - Added container-agnostic `/app` + `/workspace` tar snapshot save/restore (`environment.download_file` / `upload_file`) inside `CCVTHarborAgent` and built `scripts/run_forked_eval.py` for multi-seed counterfactual forking from identical pre-compaction checkpoints.
+- [ ] **2.4 Run forked-trajectory validation pilot** (3 tasks × 2 seeds once OpenRouter credits are topped up)
 
 ---
 
@@ -41,9 +42,10 @@ Goal: Produce a defensible, confound-free head-to-head comparison of **TracePres
   - Tasks: `ruby-rust-port`, `kubernetes-rust-rewrite`, `rust-java-lsp`, `biofabric-rust-rewrite`, `stripe-clone`, `wasm-simd`.
   - Arms: `claude_compact_50k`, `tracepress_haiku_50k`, `claude_compact_150k`, `tracepress_haiku_150k`.
   - Plus `tracepress_sonnet_150k` ablation on 3 tasks to isolate compaction algorithm from Haiku cost tiering.
-- [ ] **3.2 Tier B — Chained multi-ticket persistent repo benchmark (`N = 15–20` paired trajectories)**
-  - Build deterministic 4–5 sequential ticket sessions inside one persistent repo container forcing 3–6 real compactions per session where later tickets depend on earlier architecture/decisions.
-  - Run paired matched-threshold evaluation for real statistical power (exact McNemar, paired Wilcoxon, 95% Wilson & bootstrap CIs).
+- [x] **3.2a Tier B — Build chained multi-ticket persistent repo benchmark (`src/ccvt/tasks_chained_repo.py`)**
+  - Built 20 deterministic repos across 4 domains (`ledger`, `router`, `scheduler`, `pipeline` × 5 seeds), each with 5 sequential tickets, ~90K-char CI/prod diagnostic logs, conversational Ticket 1–2 constraints tested by hidden Ticket 5 pytest verifier, built-in fork checkpoints, and offline starter (0/5) vs oracle (5/5) pytest verification; wired into `python -m ccvt.runner --suite chained_repo`.
+- [ ] **3.2b Tier B — Run 20-task chained multi-ticket paired evaluation**
+  - Run `claude_compact_50k` vs `tracepress_haiku_50k` vs `tracepress_sonnet_50k` (and `@150k` subset) with prompt caching enabled for statistical power (exact McNemar, paired Wilcoxon, 95% Wilson & bootstrap CIs).
 - [ ] **3.3 Analysis & Publication-Grade README / Report**
   - Report pass rate, dense partial/test score, cached USD cost, wall-clock + compaction latency, cache hit rate, post-compaction re-read rate, and `drill_down` lift.
   - Commit and push all raw JSONL files and updated `README.md`.

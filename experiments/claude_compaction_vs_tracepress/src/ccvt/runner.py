@@ -20,6 +20,7 @@ from ccvt.tasks_attribution import (
     load_traces,
     run_attribution_trial,
 )
+from ccvt.tasks_chained_repo import build_all_chained_repo_tasks, run_chained_repo_trial
 from ccvt.tasks_live_agent import LIVE_ARMS, run_live_agent_trial, select_live_tasks
 from ccvt.tasks_telephone import TELEPHONE_ARMS, build_all_telephone_tasks, run_telephone_trial
 from ccvt.tracepress_engine import TracePressEngine
@@ -300,9 +301,85 @@ def run_telephone_suite(args: argparse.Namespace) -> list[dict[str, Any]]:
     return rows
 
 
+CHAINED_REPO_ARMS = [
+    "claude_compact_50k",
+    "tracepress_haiku_50k",
+    "tracepress_sonnet_50k",
+    "claude_compact_150k",
+    "tracepress_haiku_150k",
+    "tracepress_sonnet_150k",
+]
+
+
+def _worker_chained_repo(payload: dict[str, Any]) -> dict[str, Any]:
+    tasks = build_all_chained_repo_tasks(n_per_domain=payload["n_per_domain"])
+    task = next((t for t in tasks if t.task_id == payload["task_id"]), None)
+    if task is None:
+        raise ValueError(f"Unknown chained_repo task_id: {payload['task_id']}")
+    arm = payload["arm"]
+    trig = 150_000 if arm.endswith("150k") else payload["threshold_tokens"]
+    return run_chained_repo_trial(
+        task,
+        arm,
+        model=payload["model"],
+        map_model=payload["tiered_map_model"],
+        provider=payload["provider"],
+        trigger_tokens=trig,
+        keep_turns=payload["keep_turns"],
+        max_turns=payload["max_turns"],
+        enable_prompt_cache=payload["enable_prompt_cache"],
+        append_only=payload["append_only"],
+        enable_drill_down=payload["enable_drill_down"],
+    )
+
+
+def run_chained_repo_suite(args: argparse.Namespace) -> list[dict[str, Any]]:
+    tasks = build_all_chained_repo_tasks(n_per_domain=args.n_per_domain)
+    if args.task_ids:
+        tasks = [t for t in tasks if t.task_id in args.task_ids]
+    default_arms = ["claude_compact_50k", "tracepress_haiku_50k"]
+    arms = [a for a in (args.arms or default_arms) if a in CHAINED_REPO_ARMS]
+    out_path = (
+        Path(args.out_chained_repo)
+        if args.out_chained_repo
+        else (Path(args.out_dir) / f"openrouter_chained_repo_{len(tasks)}.jsonl")
+    )
+    done = set() if args.no_resume else load_completed_keys(out_path)
+    jobs = []
+    for task in tasks:
+        for arm in arms:
+            if (task.task_id, arm) in done:
+                continue
+            jobs.append(
+                {
+                    "task_id": task.task_id,
+                    "arm": arm,
+                    "model": args.model,
+                    "tiered_map_model": args.tiered_map_model,
+                    "provider": args.provider,
+                    "n_per_domain": args.n_per_domain,
+                    "max_turns": max(args.max_turns, 45),
+                    "threshold_tokens": args.threshold_tokens,
+                    "keep_turns": args.keep_turns,
+                    "enable_prompt_cache": not args.no_prompt_cache,
+                    "append_only": not args.recursive_tp,
+                    "enable_drill_down": not args.no_drill_down,
+                    "job_label": f"{task.task_id} {arm}",
+                }
+            )
+    rows = _dispatch(jobs, _worker_chained_repo, out_path, args.workers, "chained_repo")
+    if rows:
+        _summary(rows, f"Suite 4: chained repo ({out_path.name})")
+    return rows
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--suite", choices=["attribution", "live_agent", "telephone", "all"], default="all")
+    p.add_argument(
+        "--suite",
+        choices=["attribution", "live_agent", "telephone", "chained_repo", "all"],
+        default="all",
+    )
     p.add_argument("--provider", choices=["openrouter", "anthropic"], default="openrouter")
     p.add_argument("--model", default="anthropic/claude-sonnet-5.5")
     p.add_argument("--tp-map-model", default=None)
@@ -315,10 +392,14 @@ def main() -> None:
     p.add_argument("--min-total-chars", type=int, default=215_000)
     p.add_argument("--window-steps", type=int, default=5)
     p.add_argument("--n-per-archetype", type=int, default=6)
+    p.add_argument("--n-per-domain", type=int, default=5)
     p.add_argument("--n-telephone", type=int, default=16)
     p.add_argument("--n-shards", type=int, default=6)
     p.add_argument("--noise-lines-per-shard", type=int, default=80)
     p.add_argument("--compact-logs", action="store_true", help="disable verbose OTel log enrichment")
+    p.add_argument("--no-prompt-cache", action="store_true")
+    p.add_argument("--recursive-tp", action="store_true")
+    p.add_argument("--no-drill-down", action="store_true")
     p.add_argument("--threshold-tokens", type=int, default=50_000)
     p.add_argument("--keep-turns", type=int, default=2)
     p.add_argument("--max-turns", type=int, default=20)
@@ -328,6 +409,7 @@ def main() -> None:
     p.add_argument("--out-attribution", default=None)
     p.add_argument("--out-live", default=None)
     p.add_argument("--out-telephone", default=None)
+    p.add_argument("--out-chained-repo", default=None)
     args = p.parse_args()
 
     t0 = time.time()
@@ -337,6 +419,8 @@ def main() -> None:
         run_live_suite(args)
     if args.suite in ("telephone", "all"):
         run_telephone_suite(args)
+    if args.suite == "chained_repo":
+        run_chained_repo_suite(args)
     console.print(f"[bold]Finished in {time.time() - t0:.0f}s[/]")
 
 

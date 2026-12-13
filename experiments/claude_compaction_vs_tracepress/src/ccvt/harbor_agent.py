@@ -258,6 +258,7 @@ class CCVTHarborAgent(BaseAgent):
         enable_drill_down: bool | str = True,
         stop_at_tokens: int | str | None = None,
         fork_state_path: str | None = None,
+        fork_workspace_tar: str | None = None,
         **kwargs: Any,
     ) -> None:
         base_kwargs = {k: v for k, v in kwargs.items() if k in _BASE_AGENT_KWARGS}
@@ -272,6 +273,7 @@ class CCVTHarborAgent(BaseAgent):
         self.enable_drill_down = _as_bool(enable_drill_down, default=True)
         self.stop_at_tokens = int(stop_at_tokens) if stop_at_tokens not in (None, "", "None") else None
         self.fork_state_path = str(fork_state_path) if fork_state_path not in (None, "", "None") else None
+        self.fork_workspace_tar = str(fork_workspace_tar) if fork_workspace_tar not in (None, "", "None") else None
         m = model_name or "anthropic/claude-sonnet-5.5"
         if m.startswith("openrouter/"):
             m = m[len("openrouter/") :]
@@ -339,10 +341,12 @@ class CCVTHarborAgent(BaseAgent):
         file_reads_post_compaction = 0
         file_rereads_post_compaction = 0
         checkpoint_saved = False
+        workspace_restored = False
 
         # Optional counterfactual fork resume: both arms start from identical container + message prefix
         if self.fork_state_path:
-            st = load_fork_state(Path(self.fork_state_path))
+            fork_path = Path(self.fork_state_path)
+            st = load_fork_state(fork_path)
             messages = st["messages"]
             archive = {int(k): v for k, v in st["archive"].items()}
             step_counter = int(st["step_counter"])
@@ -353,6 +357,22 @@ class CCVTHarborAgent(BaseAgent):
             peak_input_tokens = int(st.get("peak_input_tokens", 0))
             seen_file_reads = set(st.get("seen_file_reads", []))
             trace_log = list(st.get("trace_log", []))
+            ws_tar_cand = (
+                Path(self.fork_workspace_tar)
+                if self.fork_workspace_tar
+                else (
+                    Path(st["workspace_tar"])
+                    if st.get("workspace_tar")
+                    else fork_path.parent / "fork_workspace.tar.gz"
+                )
+            )
+            if ws_tar_cand.exists():
+                await environment.upload_file(ws_tar_cand, "/tmp/_ccvt_fork_ws.tar.gz")
+                await asyncio.wait_for(
+                    environment.exec("tar -xzf /tmp/_ccvt_fork_ws.tar.gz -C / && rm -f /tmp/_ccvt_fork_ws.tar.gz", timeout_sec=120),
+                    timeout=150,
+                )
+                workspace_restored = True
 
         def _compact_tp_sync(new_steps: list[dict[str, Any]], prior: str, epoch_idx: int) -> str:
             assert engine is not None
@@ -384,6 +404,23 @@ class CCVTHarborAgent(BaseAgent):
                 # Optional prefix-capture checkpoint mode (stop BEFORE first compaction so both arms can fork identically)
                 if (is_prefix_capture or self.stop_at_tokens is not None) and self.stop_at_tokens:
                     if est_tok >= self.stop_at_tokens and turns_used > 1:
+                        ws_tar_local = self.logs_dir / "fork_workspace.tar.gz"
+                        ws_tar_str = ""
+                        try:
+                            snap_cmd = (
+                                "DIRS=''; for d in /app /workspace; do [ -d \"$d\" ] && DIRS=\"$DIRS ${d#/}\"; done; "
+                                "if [ -n \"$DIRS\" ]; then "
+                                "tar -czf /tmp/_ccvt_fork_ws.tar.gz -C / "
+                                "--exclude='__pycache__' --exclude='target/debug' --exclude='target/release/incremental' "
+                                "$DIRS && echo SNAP_OK; fi"
+                            )
+                            sres = await asyncio.wait_for(environment.exec(snap_cmd, timeout_sec=120), timeout=150)
+                            if sres.return_code == 0 and "SNAP_OK" in (sres.stdout or ""):
+                                self.logs_dir.mkdir(parents=True, exist_ok=True)
+                                await environment.download_file("/tmp/_ccvt_fork_ws.tar.gz", ws_tar_local)
+                                ws_tar_str = str(ws_tar_local)
+                        except Exception:  # noqa: BLE001
+                            ws_tar_str = ""
                         save_fork_state(
                             self.logs_dir / "fork_state.json",
                             {
@@ -398,6 +435,7 @@ class CCVTHarborAgent(BaseAgent):
                                 "peak_input_tokens": peak_input_tokens,
                                 "seen_file_reads": sorted(seen_file_reads),
                                 "trace_log": trace_log,
+                                "workspace_tar": ws_tar_str,
                             },
                         )
                         checkpoint_saved = True
@@ -627,6 +665,7 @@ class CCVTHarborAgent(BaseAgent):
                 "append_only": self.append_only if is_tp else None,
                 "enable_drill_down": use_drill if is_tp else False,
                 "forked_from": self.fork_state_path,
+                "workspace_restored": workspace_restored,
                 "checkpoint_saved": checkpoint_saved,
                 "pre_fork_turns": pre_fork_turns,
                 "turns_used": turns_used,

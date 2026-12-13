@@ -35,6 +35,12 @@ from ccvt.tasks_attribution import (
     score_prediction,
     to_steps,
 )
+from ccvt.tasks_chained_repo import (
+    DOMAINS,
+    build_all_chained_repo_tasks,
+    grade_repo,
+    materialize_repo,
+)
 from ccvt.tasks_live_agent import _norm, select_live_tasks
 from ccvt.tasks_telephone import build_all_telephone_tasks, _norm_accounts, _norm_code
 
@@ -378,3 +384,46 @@ def test_fork_state_checkpoint_roundtrip(tmp_path):
     save_fork_state(fp, payload)
     loaded = load_fork_state(fp)
     assert loaded == payload
+
+
+# ---------- Phase 2.3 & 3.2: Fork driver & Chained multi-ticket repo benchmark ----------
+def test_chained_repo_generator_and_starter_vs_oracle(tmp_path):
+    tasks = build_all_chained_repo_tasks(n_per_domain=5)
+    assert len(tasks) == 20
+    assert len({t.task_id for t in tasks}) == 20
+    assert {t.domain for t in tasks} == set(DOMAINS)
+
+    # Verify one task per domain with real pytest: starter fails all 5 tickets, oracle passes all 5!
+    for dom in DOMAINS:
+        t = next(x for x in tasks if x.domain == dom)
+        assert len(t.tickets) == 5
+        for log_name in ("logs/ci_ticket_1.log", "logs/prod_ticket_2.log", "logs/bench_ticket_3.log", "logs/fuzz_ticket_4.log"):
+            assert len(t.starter_files[log_name]) >= 80_000
+
+        starter_dir = materialize_repo(t, tmp_path / f"{t.task_id}_starter", use_oracle=False)
+        g_start = grade_repo(t, starter_dir)
+        assert g_start["passed"] is False
+        assert g_start["tickets_passed"] == 0
+
+        oracle_dir = materialize_repo(t, tmp_path / f"{t.task_id}_oracle", use_oracle=True)
+        g_oracle = grade_repo(t, oracle_dir)
+        assert g_oracle["passed"] is True
+        assert g_oracle["tickets_passed"] == 5
+        assert g_oracle["partial_score"] == 1.0
+
+
+def test_fork_driver_checkpoint_discovery(tmp_path):
+    import sys
+    from pathlib import Path
+
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from run_forked_eval import find_latest_fork_checkpoint, task_slug
+
+    assert task_slug("abundant/stripe-clone") == "stripe-clone"
+    ckpt = tmp_path / "prefix_capture" / "2026-12-12" / "stripe-clone__abc" / "agent" / "fork_state.json"
+    ckpt.parent.mkdir(parents=True)
+    ckpt.write_text("{}")
+    assert find_latest_fork_checkpoint(tmp_path, "abundant/stripe-clone") == ckpt
+    assert find_latest_fork_checkpoint(tmp_path, "abundant/ruby-rust-port") is None
